@@ -173,7 +173,7 @@ it('keeps both old outputs when ready target video is followed by an unaccepted 
     await f.wire.reject(mseMediaRefs.nextAudio); await flush(512);
     await expect(operation.selecting).rejects.toThrow();
     expect(f.player.selection).toEqual(operation.before); expect(f.selections).toHaveLength(operation.events);
-    noTargetAppend(f); oldPhysicalStateRetained(f); expect(f.acceptedQueue).toEqual([]);
+    noTargetAppend(f); oldPhysicalStateRetained(f); expect(f.heldDiscards).toEqual([]);
     await oldStillSubmits(f, 1_000_080_000n, 3n); expect(f.errors.some(error => error.severity === 'fatal')).toBe(false);
   } finally { await f.destroy(); }
 });
@@ -190,7 +190,7 @@ it('does not adopt accepted but incomplete target audio and retains both old out
     await oldStillSubmits(f); await vi.advanceTimersByTimeAsync(99); expect(operation.state.status).toBe('pending');
     await vi.advanceTimersByTimeAsync(1); await expect(operation.selecting).rejects.toThrow(/timed out/i);
     expect(f.player.selection).toEqual(operation.before); expect(f.selections).toHaveLength(operation.events);
-    noTargetAppend(f); oldPhysicalStateRetained(f); expect(f.acceptedQueue).toEqual([]);
+    noTargetAppend(f); oldPhysicalStateRetained(f); expect(f.heldDiscards).toEqual([]);
     await oldStillSubmits(f, 1_000_080_000n, 3n);
   } finally { await f?.destroy(); vi.useRealTimers(); }
 });
