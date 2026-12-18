@@ -32,6 +32,23 @@ function validateSamples(reads: readonly CmafChunkSamples[]): void {
 }
 
 /**
+ * Refuse a target initialization that MSE would reject with the append error
+ * algorithm (MSE §5.5.7 steps 2 and 3.1): one track of the role, a sample
+ * entry matching the catalog codec and a readable media timescale.
+ */
+export function preflightMseInit(role: 'video' | 'audio', codec: string, init: Uint8Array): void {
+  let context: LocmafTrackContext;
+  try { context = parseLocmafTrackContext(init); }
+  catch (error) { throw new Error(`Target ${role} initialization is not a single-track CMAF header`, { cause: error }); }
+  if (context.handlerType !== (role === 'video' ? 'vide' : 'soun')) throw new Error(`Target initialization has no ${role} track`);
+  if (!(context.timescale > 0)) throw new Error(`Target ${role} initialization has no media timescale`);
+  const entry = context.codecFourcc?.toLowerCase();
+  if (!entry || entry !== codec.split('.')[0]!.toLowerCase()) {
+    throw new Error(`Target ${role} initialization does not match its catalog codec "${codec}"`);
+  }
+}
+
+/**
  * Prove synchronous assembly on one owned, isolated factory instance. Inputs
  * are already selected/ordered by the engine; no live assembler, source, native
  * queue or diagnostic input token is touched. Success is assembly evidence only.

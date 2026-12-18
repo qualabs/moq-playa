@@ -271,6 +271,8 @@ export async function mediaSelectionMseFixture(options: { qualityView?: boolean;
   } catch (error) { await destroy(); throw error; }
   return { player, wire, source, headers, inits, installed, timestampOffsets, sourceMutations, appendCalls, sourceAppends, heldDiscards,
     reconfigurations, get ended() { return ended; },
+    /** Invalidate every lease as a quota flush does; its roles stay gated. */
+    invalidateLeases() { for (const state of leases) state.active = false; },
     assemblers, segments, sent, errors, selections, transportCalls, catalog, chunk, send, sendBytes, sendOld, destroy,
     get runningAssembler() {
       const assembler = assemblers[0]; if (!assembler) throw new Error('No real running assembler'); return assembler;

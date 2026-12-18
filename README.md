@@ -376,10 +376,15 @@ Reading `mediaTimelineReference` enables source-time collection; it can remain
 null until subsequent accepted media supplies evidence. Its opaque token expires
 when the source, configuration or timeline changes. An explicit map establishes
 placement, not a promise that independently published content is synchronized.
-LOC program/view changes require the running decoder configuration. Generic MSE
-changes require the running initialization and an explicit presentation map;
-unsupported changes fail before adoption. Logical A/V selection is joint, but
-native decoder and device output is not an atomic splice.
+LOC program/view changes require the running decoder configuration. MSE
+program/view changes require an explicit presentation map. When the target's
+codec, size or initialization differs, the running SourceBuffer is reconfigured
+(`changeType`) at the target's first keyframe; this needs a media source with
+`canChangeType`. A target it cannot take, or a reconfiguration it refuses
+without changing the buffer, fails before adoption and the old presentation
+keeps playing. A failure after the buffer has changed is fatal. Logical A/V
+selection is joint, but native decoder and device output is not an atomic
+splice.
 
 The player example offers program, view and audio menus from the catalog. These
 choices start the selected presentation anew, using a fresh player rather than

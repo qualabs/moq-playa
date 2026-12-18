@@ -3,7 +3,8 @@ import { expect, it, vi } from 'vitest';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
 import { boxSize } from '../../browser/src/mp4-box.js';
 import type { MediaSelectionOptions } from './index.js';
-import { mediaSelectionMseFixture, mseMediaRefs, mseMediaTracks } from '../test-support/media-selection-mse.js';
+import { buildInit } from '../../locmaf/test-support/cmaf.js';
+import { mediaSelectionMseFixture, mseMediaRefs, mseMediaTracks, type MseTrackSpec } from '../test-support/media-selection-mse.js';
 
 type Fixture = Awaited<ReturnType<typeof mediaSelectionMseFixture>>;
 const identity = (ref: { name: string; namespace: readonly string[] }) => ({ name: ref.name, namespaceFields: [...ref.namespace] });
@@ -57,9 +58,10 @@ async function oldStillSubmits(f: Fixture, ptsUs = 1_000_060_000n, object = 2n) 
   ]);
   oldIsOwned(f);
 }
-function oldPhysicalStateRetained(f: Fixture) {
+function oldPhysicalStateRetained(f: Fixture, reconfigurations = 0) {
   expect(f.installed.get('video')).toEqual(f.headers.video); expect(f.installed.get('audio')).toEqual(f.headers.audio);
-  expect(f.sourceMutations.filter(event => ['reset', 'destroy', 'changeType'].includes(event.kind))).toEqual([]);
+  expect(f.sourceMutations.filter(event => ['reset', 'destroy'].includes(event.kind))).toEqual([]);
+  expect(f.sourceMutations.filter(event => event.kind === 'changeType')).toHaveLength(reconfigurations);
 }
 
 it('starts exact-tuple old A/V through real same-config CMAF assembly and recorded source offsets', async () => {
@@ -215,5 +217,231 @@ it.each(['native offset', 'assembler placement'] as const)('invalidates captured
     if (invalidation === 'native offset') expect(f.source.getTimestampOffset?.('audio')).toBe(0.25);
     else expect(f.runningAssembler.capturePresentationPlacement('audio')?.token).not.toBe(placement?.token);
     expect(f.errors.some(error => error.severity === 'fatal')).toBe(false);
+  } finally { await f.destroy(); }
+});
+
+const retypedView = { codec: 'avc1.64001f', width: 1280, height: 720, trackId: 12 } as const;
+function viewMap(referenceToken: object): MediaSelectionOptions {
+  return { timeline: { kind: 'reference-map', referenceToken, video: { sourceTimeUs: 700_000_000n, referenceTimeUs: 1_000_000_000n } } };
+}
+async function beginView(f: Fixture, options: Omit<MediaSelectionOptions, 'timeline'> = {}) {
+  const current = await reference(f), before = f.player.selection, events = f.selections.length;
+  const selecting = f.player.selectMedia({ videoTrack: mseMediaRefs.viewVideo }, { ...viewMap(current.token), ...options });
+  const state = watch(selecting); await flush(512);
+  expect(state.status, String(state.error)).toBe('pending');
+  await f.accept('viewVideo');
+  return { current, before, events, selecting, state };
+}
+const mutations = (f: Fixture, from: number) => f.sourceMutations.slice(from)
+  .filter(event => event.kind !== 'clearTimeline').map(event => [event.kind, event.media, event.codec ?? event.value]);
+const markers = (appends: readonly { marker: number; presentationTimeUs: bigint }[], marker: number) =>
+  appends.filter(append => append.marker === marker).map(append => append.presentationTimeUs);
+function adoptedView(f: Fixture) {
+  expect(f.player.selection.video).toEqual(identity(mseMediaRefs.viewVideo));
+  expect(f.installed.get('video')).toEqual(f.inits.viewVideo);
+  expect(f.timestampOffsets.get('video')).toBe(0);
+  expect(f.errors).toEqual([]);
+}
+
+it('holds, reconfigures and then appends the first keyframe of a view with another codec, size and init', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: { viewVideo: retypedView }, deferChangeType: true });
+  try {
+    const operation = await beginView(f), mark = f.sourceMutations.length;
+    await f.send('viewVideo', 700_080_000n, 0n, 40_000n);
+    expect(operation.state.status).toBe('pending'); noTargetAppend(f);
+    expect(mutations(f, mark)).toEqual([['holdQueuedAppends', undefined, undefined], ['changeType', 'video', retypedView.codec]]);
+    expect(f.reconfigurations.map(call => [call.media, call.codec, call.init])).toEqual([['video', retypedView.codec, f.inits.viewVideo]]);
+    f.reconfigurations[0]!.succeed(); await flush(512);
+    expect(operation.state.status, String(operation.state.error)).toBe('fulfilled'); await operation.selecting;
+    adoptedView(f);
+    expect(mutations(f, mark).slice(2)).toEqual([['setTimestampOffset', 'video', 0], ['discardQueuedAppends', undefined, undefined]]);
+    expect(f.sourceAppends.at(-1)).toMatchObject({ marker: 51, init: f.inits.viewVideo, sourceKey: sourceKey(mseMediaRefs.viewVideo),
+      presentationTimeUs: 80000n, decodeTimeUs: 40000n, timestampOffset: 0 });
+    expect(f.selections.slice(operation.events)).toEqual([f.player.selection]);
+    expect(f.heldDiscards).toEqual([]);
+  } finally { await f.destroy(); }
+});
+
+it('appends target media staged during the reconfiguration after its keyframe, in order, and drops held old video', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: { viewVideo: retypedView }, deferChangeType: true });
+  try {
+    const operation = await beginView(f);
+    await f.send('viewVideo', 700_080_000n, 0n, 40_000n);
+    const before = f.appendCalls.length;
+    await f.send('viewVideo', 700_100_000n, 1n, 40_000n); await f.send('viewVideo', 700_120_000n, 2n, 40_000n);
+    await f.sendOld(1_000_080_000n, 2n);
+    expect(f.appendCalls.slice(before).map(append => [append.media, append.marker])).toEqual([['audio', 21]]);
+    f.reconfigurations[0]!.succeed(); await flush(512); await operation.selecting;
+    adoptedView(f);
+    expect(markers(f.sourceAppends, 51)).toEqual([80000n, 100000n, 120000n]);
+    expect(f.appendCalls.slice(before).filter(append => append.media === 'video').every(append => append.marker === 51)).toBe(true);
+    await f.send('viewVideo', 700_140_000n, 3n, 40_000n);
+    expect(f.sourceAppends.at(-1)).toMatchObject({ marker: 51, presentationTimeUs: 140000n, init: f.inits.viewVideo });
+  } finally { await f.destroy(); }
+});
+
+it('appends only the target init for a view with the same codec and size but another init', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: { viewVideo: { trackId: 12 } }, deferChangeType: true });
+  try {
+    const operation = await beginView(f);
+    await f.send('viewVideo', 700_080_000n, 0n, 40_000n);
+    expect(f.reconfigurations.map(call => [call.media, call.codec, call.init])).toEqual([['video', 'avc1.640028', f.inits.viewVideo]]);
+    f.reconfigurations[0]!.succeed(); await flush(512); await operation.selecting;
+    adoptedView(f);
+    expect(f.sourceAppends.at(-1)).toMatchObject({ marker: 51, init: f.inits.viewVideo, presentationTimeUs: 80000n });
+  } finally { await f.destroy(); }
+});
+
+it('places the first sample of a target with another media timescale at the mapped time', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: { viewVideo: { ...retypedView, timescale: 30000 } } });
+  try {
+    const operation = await beginView(f);
+    await f.send('viewVideo', 700_080_000n, 0n, 40_000n); await flush(512); await operation.selecting;
+    adoptedView(f);
+    expect(f.sourceAppends.at(-1)).toMatchObject({ marker: 51, presentationTimeUs: 80000n, decodeTimeUs: 40000n, ctoTicks: 1200 });
+  } finally { await f.destroy(); }
+});
+
+it('reconfigures back to the old init on a second view switch after a retype', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: { viewVideo: retypedView } });
+  try {
+    const operation = await beginView(f);
+    await f.send('viewVideo', 700_080_000n, 0n, 40_000n); await flush(512); await operation.selecting;
+    adoptedView(f);
+    await f.send('oldAudio', 1_000_100_000n, 3n);
+    const current = f.player.mediaTimelineReference;
+    if (!current) throw new Error('No reference after the first switch');
+    const back = f.player.selectMedia({ videoTrack: mseMediaRefs.oldVideo }, { timeline: { kind: 'reference-map',
+      referenceToken: current.token, video: { sourceTimeUs: 1_000_000_000n, referenceTimeUs: 1_000_000_000n } } });
+    const state = watch(back); await flush(512); expect(state.status, String(state.error)).toBe('pending');
+    await flush(256); const request = f.wire.requests.at(-1)!;
+    expect(request).toMatchObject(mseMediaRefs.oldVideo);
+    await f.wire.server.acceptSubscribe(request.id, 400n); await flush(256);
+    const stream = await f.wire.server.openSubgroup(400n, 900n, 0n, { publisherPriority: 128, hasExtensions: false });
+    await f.wire.server.sendObject(stream, 0n, f.chunk('oldVideo', 1_000_200_000n, 0n)); await flush(512);
+    expect(state.status, String(state.error)).toBe('fulfilled'); await back;
+    expect(f.reconfigurations.map(call => [call.codec, call.init])).toEqual([
+      [retypedView.codec, f.inits.viewVideo], ['avc1.640028', f.inits.oldVideo]]);
+    expect(f.installed.get('video')).toEqual(f.inits.oldVideo);
+    expect(f.sourceAppends.at(-1)).toMatchObject({ marker: 11, init: f.inits.oldVideo, presentationTimeUs: 200000n });
+    expect(f.errors).toEqual([]);
+  } finally { await f.destroy(); }
+});
+
+it.each([
+  ['two video tracks', /exactly one trak/, () => ({ init: buildInit({ trackId: 12, timescale: 90000, handler: 'vide', extraTraks: 1 }) })],
+  ['a sample entry that does not match the codec', /does not match its catalog codec/, () => ({ codec: 'hvc1.1.6.L93.90' })],
+  ['a truncated moov', /LOCMAF section 6/, () => {
+    const init = buildInit({ trackId: 12, timescale: 90000, handler: 'vide' }); return { init: init.subarray(0, init.length - 9) };
+  }],
+  ['canChangeType refusing', /decoder metadata/, () => retypedView, () => false],
+  ['no canChangeType', /decoder metadata/, () => retypedView, null],
+] as Array<[string, RegExp, () => MseTrackSpec, (() => boolean) | null | undefined]>)('refuses a view with %s before any reconfiguration while old video continues', async (_name, reason, spec, canChangeType) => {
+  const f = await mediaSelectionMseFixture({ tracks: { viewVideo: spec() }, ...(canChangeType !== undefined ? { canChangeType } : {}) });
+  try {
+    const current = await reference(f), before = f.player.selection, events = f.selections.length;
+    const selecting = f.player.selectMedia({ videoTrack: mseMediaRefs.viewVideo }, viewMap(current.token)), state = watch(selecting);
+    await flush(512);
+    if (state.status === 'pending') {
+      await f.accept('viewVideo'); await f.send('viewVideo', 700_080_000n, 0n, 40_000n); await flush(512);
+    }
+    await expect(selecting).rejects.toThrow(reason);
+    expect(f.reconfigurations).toEqual([]);
+    expect(f.sourceMutations.filter(event => event.kind === 'changeType')).toEqual([]);
+    expect(f.player.selection).toEqual(before); expect(f.selections).toHaveLength(events);
+    noTargetAppend(f); oldPhysicalStateRetained(f); await oldStillSubmits(f, 1_000_080_000n, 2n);
+    expect(f.errors.some(error => error.severity === 'fatal')).toBe(false);
+  } finally { await f.destroy(); }
+});
+
+it.each(['NotSupportedError', 'QuotaExceededError'])('keeps old video playing without a new init when the reconfiguration is refused with %s', async name => {
+  const f = await mediaSelectionMseFixture({ tracks: { viewVideo: retypedView }, deferChangeType: true });
+  try {
+    const operation = await beginView(f);
+    await f.send('viewVideo', 700_080_000n, 0n, 40_000n);
+    const before = f.appendCalls.length, mark = f.sourceMutations.length;
+    await f.sendOld(1_000_080_000n, 2n); await f.sendOld(1_000_100_000n, 3n);
+    expect(f.appendCalls.slice(before).map(append => append.marker)).toEqual([21, 21]);
+    f.reconfigurations[0]!.refuse(name); await flush(512);
+    await expect(operation.selecting).rejects.toThrow(name);
+    expect(mutations(f, mark)).toEqual([['resumeQueuedAppends', undefined, undefined]]);
+    expect(markers(f.appendCalls.slice(before), 11)).toEqual([80000n, 100000n]);
+    expect(f.appendCalls.slice(before).filter(append => append.marker === 11).map(append => append.init)).toEqual([f.inits.oldVideo, f.inits.oldVideo]);
+    expect(f.heldDiscards).toEqual([]);
+    expect(f.player.selection).toEqual(operation.before); expect(f.selections).toHaveLength(operation.events);
+    noTargetAppend(f); oldPhysicalStateRetained(f, 1);
+    await oldStillSubmits(f, 1_000_120_000n, 4n);
+    expect(f.errors.some(error => error.severity === 'fatal')).toBe(false);
+  } finally { await f.destroy(); }
+});
+
+it('fails playback when audio refuses after video was reconfigured in a program switch', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: { nextVideo: retypedView, nextAudio: { trackId: 41 } }, deferChangeType: true });
+  try {
+    const operation = await beginProgram(f);
+    await f.accept('nextVideo'); await f.accept('nextAudio');
+    await f.send('nextVideo', 90_080_000n, 0n, 40_000n); await f.send('nextAudio', 900_080_000n, 0n, 10_000n);
+    expect(f.reconfigurations.map(call => call.media)).toEqual(['video']);
+    f.reconfigurations[0]!.succeed(); await flush(512);
+    expect(f.reconfigurations.map(call => call.media)).toEqual(['video', 'audio']);
+    f.reconfigurations[1]!.refuse(); await flush(512);
+    await expect(operation.selecting).rejects.toThrow();
+    expect(f.errors.some(error => error.severity === 'fatal')).toBe(true);
+    expect(f.sourceMutations.some(event => event.kind === 'resumeQueuedAppends')).toBe(false);
+    expect(f.reconfigurations).toHaveLength(2);
+  } finally { await f.destroy(); }
+});
+
+it('fails playback without an undo when the target init is rejected after the buffer changed', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: { viewVideo: retypedView }, deferChangeType: true });
+  try {
+    const operation = await beginView(f);
+    await f.send('viewVideo', 700_080_000n, 0n, 40_000n);
+    f.reconfigurations[0]!.fail(); await flush(512);
+    await expect(operation.selecting).rejects.toThrow();
+    expect(f.ended).toBe(true);
+    expect(f.errors.some(error => error.severity === 'fatal')).toBe(true);
+    expect(f.reconfigurations).toHaveLength(1);
+    expect(f.sourceMutations.some(event => event.kind === 'resumeQueuedAppends')).toBe(false);
+    noTargetAppend(f);
+  } finally { await f.destroy(); }
+});
+
+it('fails playback when a quota flush invalidates the queue lease during the reconfiguration', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: { viewVideo: retypedView }, deferChangeType: true });
+  try {
+    const operation = await beginView(f);
+    await f.send('viewVideo', 700_080_000n, 0n, 40_000n);
+    f.invalidateLeases(); f.reconfigurations[0]!.succeed(); await flush(512);
+    await expect(operation.selecting).rejects.toThrow(/append ownership/);
+    expect(f.errors.some(error => error.severity === 'fatal')).toBe(true);
+    noTargetAppend(f);
+  } finally { await f.destroy(); }
+});
+
+it('ignores cancellation and the preparation deadline once the reconfiguration has started', async () => {
+  vi.useFakeTimers(); let f: Fixture | undefined;
+  try {
+    f = await mediaSelectionMseFixture({ tracks: { viewVideo: retypedView }, deferChangeType: true, timeoutMs: 100 });
+    const controller = new AbortController();
+    const operation = await beginView(f, { signal: controller.signal });
+    await f.send('viewVideo', 700_080_000n, 0n, 40_000n);
+    controller.abort(); await vi.advanceTimersByTimeAsync(500);
+    expect(operation.state.status).toBe('pending');
+    f.reconfigurations[0]!.succeed(); await flush(512);
+    expect(operation.state.status, String(operation.state.error)).toBe('fulfilled'); await operation.selecting;
+    adoptedView(f);
+  } finally { await f?.destroy(); vi.useRealTimers(); }
+});
+
+it('rejects a cancellation before adoption without reconfiguring', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: { viewVideo: retypedView }, deferChangeType: true });
+  try {
+    const controller = new AbortController();
+    const operation = await beginView(f, { signal: controller.signal });
+    controller.abort(); await flush(512);
+    await expect(operation.selecting).rejects.toThrow(/cancelled/);
+    expect(f.reconfigurations).toEqual([]); noTargetAppend(f); oldPhysicalStateRetained(f);
+    await oldStillSubmits(f, 1_000_080_000n, 2n);
   } finally { await f.destroy(); }
 });
