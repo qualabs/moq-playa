@@ -331,6 +331,21 @@ describe('ownership after binding', () => {
     } finally { f.adapter.destroy(); }
   });
 
+  it.each(['native retype', 'same-MIME init'] as const)('a refused %s after binding keeps it', async refusal => {
+    const f = await ready();
+    try {
+      await f.armed();
+      source.videoBuffer.autoComplete = true;
+      if (refusal === 'native retype') vi.spyOn(source.videoBuffer, 'changeType').mockImplementationOnce(() => { throw new Error('unsupported'); });
+      else source.videoBuffer.throwNextAppend = Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+      await expect(f.adapter.changeType('video', refusal === 'native retype' ? 'avc1.640029' : 'avc1.640028', VIDEO_INIT))
+        .rejects.toMatchObject({ mutated: false });
+      source.videoBuffer.autoComplete = false;
+      await f.stall(3.5);
+      expect(f.video.seekCount).toBe(1); expect(f.video.currentTime).toBeCloseTo(6.01, 5);
+    } finally { f.adapter.destroy(); }
+  });
+
   it('an unchanged timestamp offset and later tail appends keep it', async () => {
     const f = await ready();
     try {

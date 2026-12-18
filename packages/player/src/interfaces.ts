@@ -401,6 +401,16 @@ export interface MediaAppendQueueLease {
   discard(): void;
 }
 
+/** Why {@link MediaSourceLike.changeType} rejected. */
+export interface MediaReconfigurationError extends Error {
+  /**
+   * False only when the native buffer was not changed: its MIME type,
+   * initialization and coded frames are as they were before the call. A
+   * rejection without this field is treated as having changed the buffer.
+   */
+  readonly mutated: boolean;
+}
+
 /** Actual native position and containing buffered interval, in seconds. Not a source PTS or paint. */
 export interface MediaSeekSample {
   readonly epoch: object;
@@ -568,6 +578,8 @@ export interface MediaSourceLike extends VideoPlayoutCounters {
    * Resolves once the init segment has been parsed by MSE and the
    * SourceBuffer is ready to accept media bytes for the new codec.
    * Any media bytes queued during the operation are appended after.
+   * Rejects with a {@link MediaReconfigurationError} that says whether the
+   * buffer was changed, including when a reset supersedes the operation.
    *
    * @param mediaType Which SourceBuffer to retype.
    * @param codec Codec string for the new mime type
@@ -579,6 +591,13 @@ export interface MediaSourceLike extends VideoPlayoutCounters {
     codec: string,
     initData: Uint8Array,
   ): Promise<void>;
+
+  /**
+   * Whether {@link changeType} can currently reconfigure this SourceBuffer
+   * to `codec`, and parse `initData` when given. Synchronous, with no side
+   * effects. A source without it is not asked to reconfigure in place.
+   */
+  canChangeType?(mediaType: 'video' | 'audio', codec: string, initData?: Uint8Array): boolean;
 
   /**
    * The timestamp offset currently in force for a SourceBuffer.

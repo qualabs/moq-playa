@@ -222,6 +222,19 @@ it.each(['video', 'audio'] as const)('a %s retype retires the old wide-hole witn
   } finally { f.adapter.destroy(); }
 });
 
+it.each(['native retype', 'same-MIME init'] as const)('a refused %s keeps the old wide-hole witness and the watchdog episode', async refusal => {
+  const f = await ready();
+  try {
+    await f.cross();
+    if (refusal === 'native retype') vi.spyOn(source.videoBuffer, 'changeType').mockImplementationOnce(() => { throw new Error('unsupported'); });
+    else source.videoBuffer.throwNextAppend = Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+    await expect(f.adapter.changeType('video', refusal === 'native retype' ? 'avc1.640029' : 'avc1.640028', init('video')))
+      .rejects.toMatchObject({ mutated: false });
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(f.video.seekCount).toBe(1); expect(f.video.currentTime).toBe(3.9);
+  } finally { f.adapter.destroy(); }
+});
+
 it.each(['frames', 'audio target', 'append', 'retype', 'ended'] as const)('revalidates %s after the diagnostic callback', async action => {
   const f = await ready();
   try {

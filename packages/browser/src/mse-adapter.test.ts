@@ -1099,10 +1099,87 @@ describe.each(['video', 'audio'] as const)('MseMediaSource — %s reconfiguratio
 
     it('keeps a successful native retype when the init append throws', async () => {
         sb.throwNextAppend = new Error('init rejected');
-        await expect(adapter.changeType(mediaType, otherCodec, makeInit(7, 200, handler))).rejects.toThrow('init rejected');
+        await expect(adapter.changeType(mediaType, otherCodec, makeInit(7, 200, handler)))
+            .rejects.toMatchObject({ name: 'MseReconfigurationError', mutated: true, message: expect.stringContaining('init rejected') });
         await adapter.changeType(mediaType, otherCodec, makeInit(7, 200, handler));
         expect(sb.changeTypeCalls).toEqual([mime(otherCodec)]);
         expect(sb.appendedPayloads).toHaveLength(2);
+    });
+
+    it('reports a native NotSupportedError as a refusal that left the buffer unchanged', async () => {
+        vi.spyOn(sb, 'changeType').mockImplementationOnce(() => {
+            throw Object.assign(new Error('unsupported target'), { name: 'NotSupportedError' });
+        });
+        await expect(adapter.changeType(mediaType, otherCodec, makeInit(7, 200, handler)))
+            .rejects.toMatchObject({ name: 'MseReconfigurationError', mutated: false });
+        expect(sb.appendedPayloads).toHaveLength(1);
+        expect(adapter.canChangeType(mediaType, otherCodec)).toBe(true);
+    });
+
+    it('reports a same-MIME init QuotaExceededError as a refusal that left the buffer unchanged', async () => {
+        sb.throwNextAppend = Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+        await expect(adapter.changeType(mediaType, codec, makeInit(7, 200, handler)))
+            .rejects.toMatchObject({ name: 'MseReconfigurationError', mutated: false });
+        expect(sb.appendedPayloads).toHaveLength(1);
+        expect(sb.changeTypeCalls).toEqual([]);
+    });
+
+    it('resolves a completed reconfiguration', async () => {
+        await expect(adapter.changeType(mediaType, otherCodec, makeInit(7, 200, handler))).resolves.toBeUndefined();
+        expect(sb.changeTypeCalls).toEqual([mime(otherCodec)]);
+    });
+
+    it('keeps held media through a refusal and delivers it on resume', async () => {
+        sb.autoComplete = false;
+        const events: unknown[] = [], inFlight = {}, queued = {};
+        adapter.observeAppends(event => { events.push(event); });
+        adapter.appendChunk(mediaType, makeSegment({ bmd: 0, sampleCount: 1 }), 'old', 1n, inFlight);
+        adapter.appendChunk(mediaType, makeSegment({ bmd: 100, sampleCount: 1 }), 'old', 2n, queued);
+        const lease = adapter.holdQueuedAppends([mediaType]);
+        vi.spyOn(sb, 'changeType').mockImplementationOnce(() => { throw new Error('unsupported target'); });
+        const changing = adapter.changeType(mediaType, otherCodec, makeInit(7, 200, handler));
+        sb.autoComplete = true;
+        sb.updating = false; sb.fire('update'); sb.fire('updateend');
+        await expect(changing).rejects.toMatchObject({ mutated: false });
+        await flush();
+        expect(events).toEqual([{ token: inFlight, state: 'appended', reason: null }]);
+        lease.resume();
+        await flush();
+        expect(events).toEqual([{ token: inFlight, state: 'appended', reason: null }, { token: queued, state: 'appended', reason: null }]);
+    });
+
+    it('answers canChangeType without touching the buffer or its queue', async () => {
+        sb.autoComplete = false;
+        const events: unknown[] = [];
+        adapter.observeAppends(event => { events.push(event); });
+        adapter.appendChunk(mediaType, makeSegment({ bmd: 0, sampleCount: 1 }), 'old', 1n, {});
+        adapter.appendChunk(mediaType, makeSegment({ bmd: 100, sampleCount: 1 }), 'old', 2n, {});
+        const appended = sb.appendedPayloads.length;
+        const valid = makeInit(7, 200, handler, 90000);
+        expect(adapter.canChangeType(mediaType, otherCodec, valid)).toBe(true);
+        expect(adapter.canChangeType(mediaType, codec, valid)).toBe(true);
+        expect(adapter.canChangeType(mediaType, otherCodec, makeInit(7, 200, handler))).toBe(false); // no readable timescale
+        expect(adapter.canChangeType(mediaType, otherCodec, Uint8Array.of(0, 0, 0, 9))).toBe(false);
+        (globalThis.MediaSource as unknown as { isTypeSupported?: (mime: string) => boolean }).isTypeSupported = value => value !== mime(otherCodec);
+        try {
+            expect(adapter.canChangeType(mediaType, otherCodec, valid)).toBe(false);
+            expect(adapter.canChangeType(mediaType, codec, valid)).toBe(true);
+        } finally { delete (globalThis.MediaSource as unknown as { isTypeSupported?: unknown }).isTypeSupported; }
+        (sb as unknown as { changeType?: unknown }).changeType = undefined;
+        expect(adapter.canChangeType(mediaType, otherCodec, valid)).toBe(false);
+        expect(adapter.canChangeType(mediaType, codec, valid)).toBe(true);
+        expect(sb.appendedPayloads).toHaveLength(appended);
+        expect(sb.changeTypeCalls).toEqual([]);
+        expect(events).toEqual([]);
+    });
+
+    it('declines canChangeType while a reconfiguration is pending', async () => {
+        sb.autoComplete = false;
+        const changing = adapter.changeType(mediaType, codec, makeInit(7, 200, handler));
+        expect(adapter.canChangeType(mediaType, codec)).toBe(false);
+        sb.updating = false; sb.fire('update'); sb.fire('updateend');
+        await changing;
+        expect(adapter.canChangeType(mediaType, codec)).toBe(true);
     });
 
     it('uses the replacement buffer MIME after reset', async () => {
@@ -1183,13 +1260,13 @@ describe.each(['video', 'audio'] as const)('MseMediaSource — %s reconfiguratio
         expect(events).toEqual([{ token, state: 'discarded', reason: 'decoder reset' }]);
     });
 
-    it.each(['reset', 'destroy'] as const)('ignores late completion after %s while waiting for the old append', async (action) => {
+    it.each(['reset', 'destroy'] as const)('reports a superseded reconfiguration after %s while waiting for the old append', async (action) => {
         sb.autoComplete = false;
         adapter.appendChunk(mediaType, makeSegment({ bmd: 0, sampleCount: 1 }), 'old');
         const changing = adapter.changeType(mediaType, otherCodec, makeInit(7, 200, handler));
         adapter[action]();
         sb.updating = false; sb.fire('update'); sb.fire('updateend');
-        await changing;
+        await expect(changing).rejects.toMatchObject({ name: 'MseReconfigurationError', mutated: true });
         expect(sb.changeTypeCalls).toEqual([]);
         expect(sb.appendedPayloads).toHaveLength(2);
         expect(adapter.getTimestampOffset(mediaType)).toBeUndefined();
@@ -1205,7 +1282,7 @@ describe.each(['video', 'audio'] as const)('MseMediaSource — %s reconfiguratio
         replacement.autoComplete = false;
         const newChange = adapter.changeType(mediaType, codec, makeInit(9, 300, handler));
         sb.updating = false; sb.fire('update'); sb.fire('updateend');
-        await oldChange;
+        await expect(oldChange).rejects.toMatchObject({ mutated: true });
         await expect(adapter.changeType(mediaType, codec, makeInit(10, 400, handler))).rejects.toThrow(/already in changing-type/);
         replacement.updating = false; replacement.fire('update'); replacement.fire('updateend');
         await newChange;
@@ -3291,7 +3368,7 @@ describe('MseMediaSource — intent pauses and resumes established playback', ()
         video.paused = true;
         const changing = adapter.changeType('video', 'hvc1.1.6.L93.90', makeInit(1, 200));
         adapter.destroy();
-        await changing;
+        await expect(changing).rejects.toMatchObject({ mutated: true });
         await settle();
         expect(video.paused).toBe(true);
     });
@@ -4870,7 +4947,7 @@ it('does not retype a superseded buffer after an observation resets it', async (
         adapter.appendChunk('video', makeSegment({ bmd: 100, sampleCount: 1 }), 'video', 2n, {});
         const changing = adapter.changeType('video', 'avc1.42c01f', makeInit(1, 100));
         vsb.autoComplete = true; vsb.updating = false; vsb.fire('update'); vsb.fire('updateend');
-        await changing;
+        await expect(changing).rejects.toMatchObject({ mutated: true });
         expect(vsb.changeTypeCalls).toEqual([]);
     } finally { off(); adapter.destroy(); }
 });

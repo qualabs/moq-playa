@@ -16,7 +16,7 @@ import { VideoFrameIntervals } from './video-frame-intervals.js';
  * @module
  */
 
-import type { MediaSourceLike, MediaAppendToken, MediaAppendReason, MediaAppendObserver, MediaSeekResource, MediaSeekSample, MediaSwitchRecovery, VideoPlaybackQualityStats } from '@openmoq/player';
+import type { MediaSourceLike, MediaReconfigurationError, MediaAppendToken, MediaAppendReason, MediaAppendObserver, MediaSeekResource, MediaSeekSample, MediaSwitchRecovery, VideoPlaybackQualityStats } from '@openmoq/player';
 import {
   filterInitSegment,
   describeBoxes,
@@ -29,6 +29,14 @@ import {
 } from './mp4-box.js';
 import { TimelineIndex } from './timeline-index.js';
 import { mediaTrackIdentity } from './media-track-identity.js';
+
+/** A {@link MseMediaSource.changeType} rejection that says whether the SourceBuffer changed. */
+export class MseReconfigurationError extends Error implements MediaReconfigurationError {
+  constructor(message: string, readonly mutated: boolean, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'MseReconfigurationError';
+  }
+}
 
 interface AppendEntry {
   data: Uint8Array; trackName: string; trackIdentity: string; sourceKey?: string;
@@ -2030,8 +2038,10 @@ export class MseMediaSource implements MediaSourceLike {
    * @param codec Codec string for the new mime type
    *              (e.g. `"hvc1.1.6.L93.90"`).
    * @param initData Raw init segment bytes (ftyp+moov) for the new codec.
-   * @throws If the SourceBuffer is not initialized, the reconfiguration fails,
-   *         or a MIME change requires unavailable `SourceBuffer.changeType()`.
+   * @throws {MseReconfigurationError} If the SourceBuffer is not initialized,
+   *         the reconfiguration fails or is superseded by a reset, or a MIME
+   *         change requires unavailable `SourceBuffer.changeType()`. Its
+   *         `mutated` is false when the native buffer was left unchanged.
    *
    * @see https://www.w3.org/TR/media-source-2/#dom-sourcebuffer-changetype
    * @see https://www.w3.org/TR/media-source-2/#sourcebuffer-init-segment-received
@@ -2041,54 +2051,36 @@ export class MseMediaSource implements MediaSourceLike {
     codec: string,
     initData: Uint8Array,
   ): Promise<void> {
-    if (this.destroyed) return;
+    if (this.destroyed) throw new MseReconfigurationError('MseMediaSource.changeType: source destroyed', false);
     const generation = this.bufferGen;
     const buffer = mediaType === 'video' ? this.videoBuffer : this.audioBuffer;
     if (!buffer) {
-      throw new Error(`MseMediaSource.changeType: ${mediaType} SourceBuffer not initialized`);
+      throw new MseReconfigurationError(`MseMediaSource.changeType: ${mediaType} SourceBuffer not initialized`, false);
     }
-    // The adoption prepares its target before activating; any later video reconfiguration is not its own.
-    if (mediaType === 'video' && this.switchRecovery && this.switchRecovery.state !== 'reserved') this.revokeSwitchRecovery();
     const sb = buffer as SourceBuffer & { changeType?: (mime: string) => void };
     const mimeType = `${mediaType}/mp4; codecs="${codec}"`;
     const retype = this.bufferMime[mediaType] !== mimeType;
     if (retype && typeof sb.changeType !== 'function') {
-      throw new Error('MseMediaSource.changeType: SourceBuffer.changeType not supported');
+      throw new MseReconfigurationError('MseMediaSource.changeType: SourceBuffer.changeType not supported', false);
     }
     if (this.changingType[mediaType]) {
-      throw new Error(`MseMediaSource.changeType: ${mediaType} already in changing-type state`);
+      throw new MseReconfigurationError(`MseMediaSource.changeType: ${mediaType} already in changing-type state`, false);
     }
 
     this.changingType[mediaType] = true;
-    this.clearReceivingGroups(mediaType);
-    // A retype keeps the coded frames already buffered, so a narrow video
-    // hole the playhead was seen to cross is still there; hasPostHoleCoverage
-    // revalidates it against the native ranges before any recovery. Keeping
-    // it lets the watchdog recover a playhead frozen just past a switch hole
-    // when the next switch changes codec profile (as consecutive downshifts
-    // across an H.264 profile boundary do). A wide-hole witness, which can
-    // authorize skipping media, still retires. With no hole yet, the covered
-    // position also survives: a switch commit can retype after the playhead
-    // has run past the old video but before the new rendition's first range
-    // lands, and that position is what later anchors the hole. Its generation
-    // and buffer identity are revalidated whenever it is used.
-    const hole = this.wedgeVideoHole;
-    if (hole !== null && hole.start - hole.end > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC) this.clearVideoHoleEvidence();
-    this.handleWatchdogSeeked();
-    this.endRequested = false;
+    const hold = this.appendQueueHold?.types.has(mediaType) ? this.appendQueueHold : null;
+    const superseded = () => this.destroyed || generation !== this.bufferGen;
+    let mutated = false;
     try {
-      const queue = mediaType === 'video' ? this.videoQueue : this.audioQueue;
       // Discard queued media from the previous configuration before its
       // replacement init. The caller stages and re-delivers the target media.
-      const hold = this.appendQueueHold?.types.has(mediaType) ? this.appendQueueHold : null;
-      if (hold) hold.reconfigured.add(mediaType);
-      else this.discardQueue(queue, 'retype');
-      if (this.destroyed || generation !== this.bufferGen) return;
+      if (!hold) this.discardQueue(mediaType === 'video' ? this.videoQueue : this.audioQueue, 'retype');
+      if (superseded()) { mutated = true; throw new Error('superseded by a reset'); }
 
       // Wait for the in-flight mutation's terminal event before reconfiguring.
       while (this.bufferBusy(mediaType, buffer)) {
         await this.waitForBufferEvent(buffer, this.inFlightOp[mediaType]);
-        if (this.destroyed || generation !== this.bufferGen) return;
+        if (superseded()) { mutated = true; throw new Error('superseded by a reset'); }
       }
 
       // A same-MIME target still needs its init, without a native retype.
@@ -2096,17 +2088,24 @@ export class MseMediaSource implements MediaSourceLike {
       const filtered = filterInitSegment(initData, handler);
       this.logDebug('[MSE] changeType %s → %s (init=%dB, retype=%s)',
         mediaType, mimeType, filtered.byteLength, retype);
-      if (retype) {
-        sb.changeType!(mimeType);
-        this.bufferMime[mediaType] = mimeType;
-      }
-
       // Append the new init segment and wait for it to commit. Done
       // outside doAppend because init segments carry no tfdt/trun and
-      // must skip the timeline-overlap path.
-      const init = this.runMutation(mediaType, 'init-append', () => buffer.appendBuffer(filtered.buffer as ArrayBuffer));
+      // must skip the timeline-overlap path. A native refusal of either
+      // call (MSE §5.2 step 4, §5.5.4 step 7) leaves the buffer unchanged.
+      let init: BufferOperation;
+      try {
+        if (retype) {
+          sb.changeType!(mimeType);
+          mutated = true;
+          this.bufferMime[mediaType] = mimeType;
+        }
+        init = this.runMutation(mediaType, 'init-append', () => buffer.appendBuffer(filtered.buffer as ArrayBuffer));
+        mutated = true;
+      } finally {
+        if (mutated) this.retirePreviousConfiguration(mediaType, hold);
+      }
       await this.waitForBufferEvent(buffer, init);
-      if (this.destroyed || generation !== this.bufferGen) return;
+      if (superseded()) throw new Error('superseded by a reset');
 
       // Init defaults can differ even when the MIME is unchanged.
       const trexMap = readTrexDefaults(filtered);
@@ -2131,8 +2130,12 @@ export class MseMediaSource implements MediaSourceLike {
         timelines.clear();
         this.lateAppendFloor[mediaType].clear();
       }
+    } catch (error) {
+      throw new MseReconfigurationError(`MseMediaSource.changeType: ${error instanceof Error ? error.message : String(error)}`,
+        mutated, { cause: error });
     } finally {
       if (generation === this.bufferGen) this.changingType[mediaType] = false;
+      if (!mutated && !superseded()) this.drainQueue(mediaType);
     }
 
     // Resume normal append flow for anything queued during the change.
@@ -2142,6 +2145,48 @@ export class MseMediaSource implements MediaSourceLike {
     // Re-trigger play through the owned lifecycle so a late codec switch cannot
     // restart a player that has been paused (intent withdrawn) or destroyed.
     this.resumePlayback();
+  }
+
+  /**
+   * Whether {@link changeType} can reconfigure `mediaType` now: the buffer
+   * exists and is not reconfiguring, a MIME change has native support, and
+   * `initData`, when given, has a readable media timescale.
+   */
+  canChangeType(mediaType: 'video' | 'audio', codec: string, initData?: Uint8Array): boolean {
+    const buffer = mediaType === 'video' ? this.videoBuffer : this.audioBuffer;
+    if (this.destroyed || !buffer || this.changingType[mediaType]) return false;
+    const mimeType = `${mediaType}/mp4; codecs="${codec}"`;
+    if (this.bufferMime[mediaType] !== mimeType) {
+      if (typeof (buffer as SourceBuffer & { changeType?: unknown }).changeType !== 'function') return false;
+      const MS = (globalThis as { MediaSource?: { isTypeSupported?: (m: string) => boolean } }).MediaSource;
+      if (typeof MS?.isTypeSupported === 'function' && !MS.isTypeSupported(mimeType)) return false;
+    }
+    if (initData === undefined) return true;
+    try { return readMdhdTimescale(filterInitSegment(initData, mediaType === 'video' ? 'vide' : 'soun')) !== null; }
+    catch { return false; }
+  }
+
+  /** Side effects of a reconfiguration that has changed the native buffer. */
+  private retirePreviousConfiguration(mediaType: 'video' | 'audio', hold: AppendQueueHold | null): void {
+    // The adoption prepares its target before activating; any later video reconfiguration is not its own.
+    if (mediaType === 'video' && this.switchRecovery && this.switchRecovery.state !== 'reserved') this.revokeSwitchRecovery();
+    this.clearReceivingGroups(mediaType);
+    // A retype keeps the coded frames already buffered, so a narrow video
+    // hole the playhead was seen to cross is still there; hasPostHoleCoverage
+    // revalidates it against the native ranges before any recovery. Keeping
+    // it lets the watchdog recover a playhead frozen just past a switch hole
+    // when the next switch changes codec profile (as consecutive downshifts
+    // across an H.264 profile boundary do). A wide-hole witness, which can
+    // authorize skipping media, still retires. With no hole yet, the covered
+    // position also survives: a switch commit can retype after the playhead
+    // has run past the old video but before the new rendition's first range
+    // lands, and that position is what later anchors the hole. Its generation
+    // and buffer identity are revalidated whenever it is used.
+    const hole = this.wedgeVideoHole;
+    if (hole !== null && hole.start - hole.end > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC) this.clearVideoHoleEvidence();
+    this.handleWatchdogSeeked();
+    this.endRequested = false;
+    hold?.reconfigured.add(mediaType);
   }
 
   /**

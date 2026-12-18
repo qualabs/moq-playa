@@ -134,6 +134,7 @@ export type {
   MediaSwitchRecovery,
   MediaSeekSample,
   MediaAppendQueueLease,
+  MediaReconfigurationError,
   CmafSourceReceipt,
   VideoPlaybackQualityStats,
   MediaAppendToken,
