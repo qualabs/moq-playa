@@ -12,17 +12,21 @@ export function observeMseProgramSwitch() {
   /** @typedef {import('./mse-program-switch-observer.mjs').MseProgramSegment} Segment */
   /** @type {Segment[]} */ const segments = [];
   /** @type {import('./mse-program-switch-observer.mjs').MseProgramObserverSnapshot['queues']} */ const queues = [];
+  /** @type {import('./mse-program-switch-observer.mjs').MseProgramObserverSnapshot['reconfigurations']} */ const reconfigurations = [];
   /** @type {string[]} */ const failures = [];
   /** @type {Map<Segment, Uint8Array>} */ const payloads = new Map();
   /** @type {Map<object, Segment>} */ const pending = new Map();
   /** @type {WeakSet<object>} */ const completed = new WeakSet();
   /** @type {Set<() => void>} */ const cleanup = new Set();
-  let sources = 0, overflow = false, disposed = false, refuseQueue = false, retainedBytes = 0;
+  let sources = 0, overflow = false, disposed = false, refuseQueue = false, refuseCapability = false, retainedBytes = 0;
+  /** @param {import('./mse-program-switch-observer.mjs').MseProgramObserverSnapshot['reconfigurations'][number]} record */
+  const reconfigured = record => { if (reconfigurations.length < 32) reconfigurations.push(record); else overflow = true; };
   const fail = /** @param {string} reason */ reason => { if (failures.length < 32) failures.push(reason); else overflow = true; };
   const sameBytes = /** @param {Uint8Array} a @param {Uint8Array} b */ (a, b) =>
     a.length === b.length && a.every((value, index) => value === b[index]);
   const snapshot = () => ({ sources, overflow, failures: [...failures], segments: segments.map(record => ({ ...record })),
-    queues: queues.map(record => ({ ...record, roles: [...record.roles] })) });
+    queues: queues.map(record => ({ ...record, roles: [...record.roles] })),
+    reconfigurations: reconfigurations.map(record => ({ ...record })) });
   return {
     /** @template {import('../../packages/player/src/interfaces.js').MediaSourceLike} T @param {T} source @returns {T} */
     source(source) {
@@ -30,7 +34,7 @@ export function observeMseProgramSwitch() {
       if (++sources !== 1 || !source.observeAppends || !source.holdQueuedAppends) {
         fail('missing or replaced observable native source'); return source;
       }
-      const append = source.appendChunk, hold = source.holdQueuedAppends;
+      const append = source.appendChunk, hold = source.holdQueuedAppends, change = source.changeType, canChange = source.canChangeType;
       const remove = source.observeAppends(event => {
         if (completed.has(event.token)) { fail('duplicate append terminal'); return; }
         const record = pending.get(event.token);
@@ -83,11 +87,38 @@ export function observeMseProgramSwitch() {
         if (refused) throw new Error('MSE acceptance injected queue acquisition refusal');
         return Reflect.apply(hold, source, args);
       };
+      /** @type {NonNullable<typeof source.changeType>} */
+      const observedChange = async function (...args) {
+        const record = { timeMs: performance.now(), kind: /** @type {const} */ ('changeType'), mediaType: args[0], codec: args[1],
+          result: /** @type {'pending' | 'resolved' | 'rejected'} */ ('pending'), mutated: /** @type {boolean | null} */ (null) };
+        if (!disposed) reconfigured(record);
+        try {
+          await Reflect.apply(/** @type {NonNullable<typeof source.changeType>} */ (change), source, args);
+          record.result = 'resolved'; record.mutated = true;
+        } catch (error) {
+          const mutated = typeof error === 'object' && error !== null ? Reflect.get(error, 'mutated') : undefined;
+          record.result = 'rejected'; record.mutated = typeof mutated === 'boolean' ? mutated : null;
+          throw error;
+        }
+      };
+      /** @type {NonNullable<typeof source.canChangeType>} */
+      const observedCanChange = function (...args) {
+        if (!disposed && refuseCapability) {
+          refuseCapability = false;
+          reconfigured({ timeMs: performance.now(), kind: 'capability-refused', mediaType: args[0], codec: args[1], result: 'rejected', mutated: false });
+          return false;
+        }
+        return Reflect.apply(/** @type {NonNullable<typeof source.canChangeType>} */ (canChange), source, args);
+      };
       source.appendChunk = observedAppend; source.holdQueuedAppends = observedHold;
+      if (change) source.changeType = observedChange;
+      if (canChange) source.canChangeType = observedCanChange;
       cleanup.add(() => {
         remove();
         if (source.appendChunk === observedAppend) source.appendChunk = append;
         if (source.holdQueuedAppends === observedHold) source.holdQueuedAppends = hold;
+        if (source.changeType === observedChange) source.changeType = change;
+        if (source.canChangeType === observedCanChange) source.canChangeType = canChange;
       });
       return source;
     },
@@ -140,6 +171,24 @@ export function observeMseProgramSwitch() {
     pageHooks(player) { return { mseProgramSnapshot: snapshot, armMseQueueRefusal() {
       if (disposed || sources !== 1 || refuseQueue || queues.some(record => record.kind === 'refused')) throw new Error('Queue refusal cannot be armed');
       refuseQueue = true;
+    },
+    /** @param {'native' | 'capability'} kind */
+    armMseReconfigurationRefusal(kind) {
+      if (disposed || sources !== 1 || refuseCapability || reconfigurations.some(record => record.kind !== 'changeType')) {
+        throw new Error('Reconfiguration refusal cannot be armed');
+      }
+      if (kind === 'capability') { refuseCapability = true; return; }
+      // The SourceBuffer itself refuses the MIME change (MSE §5.2 step 4), so
+      // the adapter's own refusal path runs. Restored after its single use.
+      const native = SourceBuffer.prototype.changeType;
+      const refuse = /** @type {typeof native} */ (function (mime) {
+        SourceBuffer.prototype.changeType = native;
+        reconfigured({ timeMs: performance.now(), kind: 'native-refused', mediaType: mime.startsWith('video/') ? 'video' : 'audio',
+          codec: mime, result: 'rejected', mutated: false });
+        throw new DOMException('MSE acceptance injected native changeType refusal', 'NotSupportedError');
+      });
+      SourceBuffer.prototype.changeType = refuse;
+      cleanup.add(() => { if (SourceBuffer.prototype.changeType === refuse) SourceBuffer.prototype.changeType = native; });
     },
     /** @param {'program' | 'view'} mode @param {import('./program-switch.fixture.mjs').ProgramSwitchVariant} variant */
     async selectMseMapped(mode, variant) {

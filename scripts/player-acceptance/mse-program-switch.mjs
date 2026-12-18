@@ -6,11 +6,28 @@ export { prepareProgramSwitchVariant as prepareMseProgramSwitchVariant } from '.
 
 // Explicit-only runner entries. Reuse the LOC-qualified relocated CMAF files,
 // publish via publish-fixture --loop --pace-media --catalog-format cmsf-01.
-export const mseProgramSwitchCases = Object.freeze(['program', 'view'].flatMap(mode =>
-  ['adopt', 'queue-refusal'].map(outcome => Object.freeze({
-    name: `mse-${mode}-switch-${outcome === 'adopt' ? 'reference-map' : outcome}`,
-    mode: /** @type {'program' | 'view'} */ (mode), outcome: /** @type {'adopt' | 'queue-refusal'} */ (outcome),
-  }))));
+// Retype cases switch to separately encoded video with its own size, AVC
+// level and initialization, so the running SourceBuffer is reconfigured.
+export const mseProgramSwitchCases = Object.freeze([
+  ...['program', 'view'].flatMap(mode => ['adopt', 'queue-refusal'].map(outcome => ({
+    name: `mse-${mode}-switch-${outcome === 'adopt' ? 'reference-map' : outcome}`, mode, outcome, retype: false }))),
+  ...['program', 'view'].map(mode => ({ name: `mse-${mode}-switch-retype`, mode, outcome: 'adopt', retype: true })),
+  ...['native-refusal', 'capability-refusal'].map(outcome => ({ name: `mse-view-switch-retype-${outcome}`, mode: 'view', outcome, retype: true })),
+].map(item => Object.freeze(/** @type {{ name: string; mode: import('./mse-program-switch.mjs').MseProgramSwitchPlan['mode'];
+  outcome: import('./mse-program-switch.mjs').MseProgramSwitchPlan['outcome']; retype: boolean }} */ (item))));
+
+/** The message a refused selection reports for each injected refusal. */
+const refusalMessages = Object.freeze({
+  'queue-refusal': 'MSE acceptance injected queue acquisition refusal',
+  'native-refusal': 'MSE acceptance injected native changeType refusal',
+  'capability-refusal': 'Cannot prepare changed video decoder metadata on this adapter',
+});
+
+/** @param {import('./mse-program-switch.mjs').MseProgramSwitchPlan} plan */
+function oldDimensions(plan) {
+  const { width, height } = plan.variant.tracks.oldVideo;
+  return width === undefined || height === undefined ? {} : { videoWidth: width, videoHeight: height };
+}
 
 /** @param {import('./mse-program-switch-observer.mjs').MseProgramSegment} segment */
 function placement(segment) {
@@ -67,7 +84,7 @@ export function assessMseProgramSwitch(result, plan) {
       || Object.values(plan.variant.encodedPayloadProof).some(item => item.bytes <= 0 || !/^[a-f0-9]{64}$/.test(item.beforeSha256)
         || item.beforeSha256 !== item.afterSha256)) failures.add('fixture-payload-proof');
   const targetSamples = observed.samples.filter(sample => sample.wallMs >= targetFromMs);
-  const oldExpected = { ...plan.expected, outputKind: /** @type {const} */ ('video'), audioHz: 440 };
+  const oldExpected = { ...plan.expected, ...oldDimensions(plan), outputKind: /** @type {const} */ ('video'), audioHz: 440 };
   const newExpected = { ...oldExpected, audioHz: adopted && program ? 880 : 440 };
   for (const reason of assessAudioSwitchOutput(baseline.samples, oldExpected).failures) failures.add(`baseline-${reason}`);
   for (const reason of assessAudioSwitchOutput(targetSamples, newExpected).failures) failures.add(`output-${reason}`);
@@ -84,8 +101,26 @@ export function assessMseProgramSwitch(result, plan) {
         || capture.nativeMse.buffers.some(item => !Number.isFinite(item.offset))) failures.add('native-buffer-owner');
     if (capture.mseProgram.sources !== 1 || capture.mseProgram.overflow || capture.mseProgram.failures.length) failures.add('native-source-evidence');
   }
+  const nativeCalls = observed.nativeMse?.calls.slice(baseline.nativeMse?.calls.length ?? 0) ?? [];
+  const videoBuffer = observed.nativeMse?.buffers.find(item => item.mime.startsWith('video/'));
+  const expectedRetype = adopted && plan.retype && targetVideo.codec !== tracks.oldVideo.codec;
   if (JSON.stringify(baseline.nativeMse?.buffers) !== JSON.stringify(observed.nativeMse?.buffers)
-      || observed.nativeMse?.calls.length !== baseline.nativeMse?.calls.length) failures.add('native-buffer-replaced-or-retyped');
+      || (expectedRetype ? nativeCalls.length !== 1 || nativeCalls[0]?.bufferId !== videoBuffer?.id
+        || nativeCalls[0]?.mime !== `video/mp4; codecs="${targetVideo.codec}"` || nativeCalls[0]?.error !== null
+        || nativeCalls[0]?.offsetAfter !== nativeCalls[0]?.offsetBefore
+        : nativeCalls.length !== 0)) failures.add('native-buffer-replaced-or-retyped');
+  const reconfigurations = observed.mseProgram.reconfigurations.filter(item => item.timeMs >= requestedAtMs);
+  const expectedReconfigurations = !plan.retype || plan.outcome === 'queue-refusal' ? []
+    : plan.outcome === 'capability-refusal' ? ['capability-refused']
+    : plan.outcome === 'native-refusal' ? ['changeType:video:rejected:false', 'native-refused']
+    : [`changeType:video:resolved:true`, ...(program && targetAudio.codec !== tracks.oldAudio.codec ? ['changeType:audio:resolved:true'] : [])];
+  const reconfigurationKinds = reconfigurations.map(item => item.kind === 'changeType'
+    ? `changeType:${item.mediaType}:${item.result}:${item.mutated}` : item.kind).sort();
+  if (!plan.retype || plan.outcome !== 'adopt' || !program) {
+    if (JSON.stringify(reconfigurationKinds) !== JSON.stringify([...expectedReconfigurations].sort())) failures.add('reconfiguration-not-exercised');
+  } else if (!reconfigurationKinds.includes('changeType:video:resolved:true')
+      || reconfigurationKinds.some(kind => !kind.endsWith(':resolved:true'))) failures.add('reconfiguration-not-exercised');
+  if (!adopted && observed.nativeEvents.some(event => event.type === 'waiting' && event.timeMs >= requestedAtMs)) failures.add('refusal-waiting');
   for (const reason of wireFailures(observed.programWire, plan)) failures.add(reason);
   const initialWire = baseline.programWire?.subscriptions ?? [];
   if (baseline.programWire?.connections !== 1 || baseline.programWire.overflow || initialWire.length !== 3
@@ -113,14 +148,14 @@ export function assessMseProgramSwitch(result, plan) {
       || !correctChanges || refused.length !== 0 || result.refusal !== null
     : after.media.currentProgram !== before.media.currentProgram || after.media.currentView !== before.media.currentView
       || after.media.currentAudioTrackId !== before.media.currentAudioTrackId || changes.length !== 0 || refused.length !== 1
-      || !result.refusal?.includes('MSE acceptance injected queue acquisition refusal')) failures.add('selection-outcome');
+      || !result.refusal?.includes(refusalMessages[/** @type {Exclude<typeof plan.outcome, 'adopt'>} */ (plan.outcome)])) failures.add('selection-outcome');
   if (eventIdentity !== timeline.id || failedChanges.length !== (adopted ? 0 : 1)) failures.add('selection-event-identity');
   if (adopted && program && field(field(changes[1]?.data, 'view'), 'id') !== expectedView) failures.add('selection-event-identity');
   if (after.selection.levels.length !== 1 || after.selection.levels[0]?.trackName !== (adopted ? targetVideo.name : tracks.oldVideo.name)
       || after.selection.audioTracks[after.selection.currentAudioTrack]?.trackName !== (adopted ? targetAudio.name : tracks.oldAudio.name)
       || !program && after.media.currentAudioTrackId !== before.media.currentAudioTrackId) failures.add('adopted-track-identity');
   const queueRefusals = observed.mseProgram.queues.filter(item => item.kind === 'refused' && item.timeMs >= requestedAtMs);
-  if (adopted ? queueRefusals.length !== 0 : queueRefusals.length !== 1) failures.add('queue-refusal-not-exercised');
+  if (plan.outcome === 'queue-refusal' ? queueRefusals.length !== 1 : queueRefusals.length !== 0) failures.add('queue-refusal-not-exercised');
   const key = /** @param {string} name */ name => JSON.stringify([[plan.namespace], name]);
   const segments = observed.mseProgram.segments;
   const reference = [...baseline.mseProgram.segments].reverse().find(item => item.mediaType === 'audio'
@@ -193,11 +228,16 @@ export async function checkMseProgramSwitch(page, evidence, bounded, plan) {
   await bounded(page.evaluate(() => window.playerAcceptance.begin(false)), 5000, 'begin old native MSE window');
   await bounded(page.waitForTimeout(5750), 7000, 'old native video/PCM window');
   evidence.baseline = await capture(); evidence.before = await read();
-  assert.deepEqual(assessAudioSwitchOutput(evidence.baseline.samples, { ...plan.expected, outputKind: 'video', audioHz: 440 }).failures, [], 'Old native output must be healthy');
+  assert.deepEqual(assessAudioSwitchOutput(evidence.baseline.samples, { ...plan.expected, ...oldDimensions(plan), outputKind: 'video', audioHz: 440 }).failures,
+    [], 'Old native output must be healthy');
   if (plan.outcome === 'queue-refusal') await bounded(page.evaluate(() => {
     const state = /** @type {Window['playerAcceptance'] & import('./mse-program-switch-observer.mjs').MseProgramPageHooks} */ (window.playerAcceptance);
     state.armMseQueueRefusal();
   }), 5000, 'arm one queue acquisition refusal');
+  if (plan.outcome === 'native-refusal' || plan.outcome === 'capability-refusal') await bounded(page.evaluate(kind => {
+    const state = /** @type {Window['playerAcceptance'] & import('./mse-program-switch-observer.mjs').MseProgramPageHooks} */ (window.playerAcceptance);
+    state.armMseReconfigurationRefusal(kind);
+  }, plan.outcome === 'native-refusal' ? 'native' : 'capability'), 5000, 'arm one reconfiguration refusal');
   evidence.requestedAtMs = await bounded(page.evaluate(() => performance.now()), 5000, 'mapped MSE request time');
   // The page's existing public helpers keep the canonical opaque token in its
   // realm. For a refusal retain the descriptive reference before calling them.
@@ -210,13 +250,13 @@ export async function checkMseProgramSwitch(page, evidence, bounded, plan) {
   evidence.timeline = response.timeline;
   const beforeFrames = evidence.before.sample?.presentedFrames;
   assert.ok(typeof beforeFrames === 'number', 'Missing real pre-switch rVFC output');
-  await bounded(page.waitForFunction(({ requestedAtMs, frames, hz }) => {
+  await bounded(page.waitForFunction(({ requestedAtMs, frames, hz, width, height }) => {
     const sample = window.playerAcceptance.latestSample;
     return sample !== undefined && sample.outputKind === 'video' && sample.presentedFrames >= frames + 8
       && typeof sample.nativeFrameAtMs === 'number' && sample.nativeFrameAtMs > requestedAtMs && sample.wallMs > requestedAtMs && sample.pictureChange > 1
-      && sample.nativeFrameWidth === 640 && sample.nativeFrameHeight === 360 && sample.audioRms > 0.015
+      && sample.nativeFrameWidth === width && sample.nativeFrameHeight === height && sample.audioRms > 0.015
       && Math.abs(sample.audioPeakHz - hz) <= 35;
-  }, { requestedAtMs: evidence.requestedAtMs, frames: beforeFrames,
+  }, { requestedAtMs: evidence.requestedAtMs, frames: beforeFrames, width: plan.expected.videoWidth, height: plan.expected.videoHeight,
     hz: plan.outcome === 'adopt' && plan.mode === 'program' ? 880 : 440 }, { polling: 100, timeout: 15000 }), 17000, 'fresh native MSE output');
   evidence.targetFromMs = await bounded(page.evaluate(() => performance.now()), 5000, 'native target window start');
   evidence.readinessAfterMs = evidence.targetFromMs - evidence.requestedAtMs;

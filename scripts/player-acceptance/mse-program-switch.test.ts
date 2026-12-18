@@ -59,9 +59,9 @@ function receipt(name: string, type: 'video' | 'audio', rawOrigin: number, wallM
     rebasedPtsTicks: String(wallMs), endTicks: String(wallMs + 500), timescale: 1000, offset,
     submittedAtMs: wallMs - 100, completedAtMs: wallMs - 50, state: 'appended', reason: null };
 }
-function fixture(mode: 'program' | 'view' = 'program', outcome: 'adopt' | 'queue-refusal' = 'adopt') {
+function fixture(mode: 'program' | 'view' = 'program', outcome: MseProgramSwitchPlan['outcome'] = 'adopt') {
   const adopted = outcome === 'adopt', program = mode === 'program';
-  const plan: MseProgramSwitchPlan = { mode, outcome, namespace, relayUrl, variant: structuredClone(variant),
+  const plan: MseProgramSwitchPlan = { mode, outcome, retype: false, namespace, relayUrl, variant: structuredClone(variant),
     expected: { outputKind: 'video', videoWidth: 640, videoHeight: 360, videoFps: 24, audioHz: adopted && program ? 880 : 440 } };
   const all = samples(mode, adopted), baselineSamples = all.slice(0, 26);
   const segments: MseProgramSegment[] = [];
@@ -85,7 +85,8 @@ function fixture(mode: 'program' | 'view' = 'program', outcome: 'adopt' | 'queue
     nativeMse: { calls: [], buffers: [{ id: 0, mime: 'video/mp4; codecs="avc1.42c01e"', offset }, { id: 1, mime: 'audio/mp4; codecs="opus"', offset }] },
     programWire: { connections: 1, overflow: false, subscriptions: isBaseline ? baselineWire : [...baselineWire, ...newWire] },
     mseProgram: { sources: 1, overflow: false, failures: [], segments: isBaseline ? segments.filter(item => (item.completedAtMs ?? Infinity) < 7500) : segments,
-      queues: isBaseline ? [] : [{ kind: adopted ? 'acquire' : 'refused', timeMs: 8150, roles: program ? ['video', 'audio'] : ['video'] }] },
+      queues: isBaseline ? [] : [{ kind: adopted ? 'acquire' : 'refused', timeMs: 8150, roles: program ? ['video', 'audio'] : ['video'] }],
+      reconfigurations: [] },
     warmStart: null, decodedSource: null, playbackQuality: { before: null, reported: null, after: null },
     outputState: { presentedFrames: 100, currentTime: 10, audioRms: 0.08, audioContext: 'running', videoPaused: false, videoTime: 10, videoReadyState: 4, buffered: [[0, 30]] },
     levels: [], videoGroups: [], audioTracks: [],
@@ -97,10 +98,50 @@ function fixture(mode: 'program' | 'view' = 'program', outcome: 'adopt' | 'queue
   return { plan, result };
 }
 
-it('reuses the relocated fixture implementation and registers four explicit-only native cases', () => {
+it('reuses the relocated fixture implementation and registers the explicit-only native cases', () => {
   expect(prepareMseProgramSwitchVariant).toBe(prepareProgramSwitchVariant);
-  expect(mseProgramSwitchCases.map(item => item.name)).toEqual(['mse-program-switch-reference-map', 'mse-program-switch-queue-refusal',
-    'mse-view-switch-reference-map', 'mse-view-switch-queue-refusal']);
+  expect(mseProgramSwitchCases.map(item => [item.name, item.retype])).toEqual([
+    ['mse-program-switch-reference-map', false], ['mse-program-switch-queue-refusal', false],
+    ['mse-view-switch-reference-map', false], ['mse-view-switch-queue-refusal', false],
+    ['mse-program-switch-retype', true], ['mse-view-switch-retype', true],
+    ['mse-view-switch-retype-native-refusal', true], ['mse-view-switch-retype-capability-refusal', true]]);
+});
+
+/** A view switch to separately encoded video, retyped from AVC level 3.0 to 4.0. */
+function retypeFixture(outcome: 'adopt' | 'native-refusal') {
+  const f = fixture('view', outcome === 'adopt' ? 'adopt' : 'queue-refusal');
+  const message = 'MseMediaSource.changeType: MSE acceptance injected native changeType refusal';
+  f.plan = { ...f.plan, outcome, retype: true };
+  f.plan.variant.tracks.oldVideo.codec = 'avc1.42c01e'; f.plan.variant.tracks.viewVideo.codec = 'avc1.42c028';
+  const observed = f.result.observed, buffers = observed.nativeMse!.buffers;
+  if (outcome === 'adopt') {
+    observed.nativeMse = { buffers, calls: [{ timeMs: 8160, bufferId: 0, mime: 'video/mp4; codecs="avc1.42c028"', offsetBefore: offset, offsetAfter: offset, error: null }] };
+    observed.mseProgram.reconfigurations = [{ timeMs: 8160, kind: 'changeType', mediaType: 'video', codec: 'avc1.42c028', result: 'resolved', mutated: true }];
+  } else {
+    observed.mseProgram.queues = [{ kind: 'acquire', timeMs: 8150, roles: ['video'] }];
+    observed.mseProgram.reconfigurations = [
+      { timeMs: 8160, kind: 'changeType', mediaType: 'video', codec: 'avc1.42c028', result: 'rejected', mutated: false },
+      { timeMs: 8160, kind: 'native-refused', mediaType: 'video', codec: 'video/mp4; codecs="avc1.42c028"', result: 'rejected', mutated: false }];
+    observed.events = [{ timeMs: 8200, type: 'viewchangefailed', data: { viewId: 'v4', message } }];
+    f.result.refusal = message;
+  }
+  return f;
+}
+
+it('accepts a view adoption that retyped the one video SourceBuffer with a preserved offset', () => {
+  const f = retypeFixture('adopt');
+  expect(assessMseProgramSwitch(f.result, f.plan).failures).toEqual([]);
+  f.result.observed.nativeMse!.calls = [];
+  expect(assessMseProgramSwitch(f.result, f.plan).failures).toContain('native-buffer-replaced-or-retyped');
+});
+
+it('accepts a refused native retype only while the old view keeps playing without waiting', () => {
+  const f = retypeFixture('native-refusal');
+  expect(assessMseProgramSwitch(f.result, f.plan).failures).toEqual([]);
+  f.result.observed.nativeEvents = [{ timeMs: 8300, type: 'waiting' }];
+  expect(assessMseProgramSwitch(f.result, f.plan).failures).toEqual(['refusal-waiting']);
+  f.result.observed.nativeEvents = []; f.result.observed.mseProgram.reconfigurations = [];
+  expect(assessMseProgramSwitch(f.result, f.plan).failures).toEqual(['reconfiguration-not-exercised']);
 });
 
 it('accepts both changed facade dimensions from one joint program adoption', () => {

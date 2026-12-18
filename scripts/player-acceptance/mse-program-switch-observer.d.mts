@@ -23,10 +23,13 @@ export interface MseProgramObserverSnapshot {
   failures: string[];
   segments: MseProgramSegment[];
   queues: Array<{ timeMs: number; kind: 'acquire' | 'refused'; roles: ('video' | 'audio')[] }>;
+  reconfigurations: Array<{ timeMs: number; kind: 'changeType' | 'native-refused' | 'capability-refused'; mediaType: 'video' | 'audio';
+    codec: string; result: 'pending' | 'resolved' | 'rejected'; mutated: boolean | null }>;
 }
 export interface MseProgramPageHooks {
   mseProgramSnapshot(): MseProgramObserverSnapshot;
   armMseQueueRefusal(): void;
+  armMseReconfigurationRefusal(kind: 'native' | 'capability'): void;
   selectMseMapped(mode: 'program' | 'view', variant: import('./program-switch.fixture.mjs').ProgramSwitchVariant): Promise<{
     timeline: Awaited<ReturnType<Window['playerAcceptance']['selectProgramMapped']>>; refusal: string | null;
   }>;

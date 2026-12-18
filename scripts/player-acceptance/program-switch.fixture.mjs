@@ -11,16 +11,23 @@ const hash = /** @param {Uint8Array} bytes */ bytes => createHash('sha256').upda
  * Five unique LOC tracks from the existing 360p AVC + English/Spanish Opus fixture.
  * Only tfdt headers move; sample payloads, CTOs, durations and decoder configs do not.
  * The LOC publisher explicitly retains these on-disk origins, but paces from zero.
+ * With `distinctVideo`, the view and next-program video come from the separately
+ * encoded 720p and 1080p renditions, each with its own initialization.
  * @param {string} source @param {string} destination
  * @param {Readonly<Record<string, unknown>>} provenance
+ * @param {{ distinctVideo?: boolean }} [options]
  */
-export async function prepareProgramSwitchVariant(source, destination, provenance) {
+export async function prepareProgramSwitchVariant(source, destination, provenance, options = {}) {
   /** @type {import('../../examples/node-publisher/src/fixture.js').FixtureManifest} */
   const original = JSON.parse(await readFile(join(source, 'manifest.json'), 'utf8'));
   const video = original.tracks.find(track => track.name === 'video-360' && track.role === 'video');
   const english = original.tracks.find(track => track.role === 'audio' && track.lang === 'en');
   const spanish = original.tracks.find(track => track.role === 'audio' && track.lang === 'es');
   assert.ok(video && english && spanish, 'Program fixture needs 360p video and en/es audio');
+  const distinct = options.distinctVideo === true;
+  const viewInput = distinct ? original.tracks.find(track => track.name === 'video-720' && track.role === 'video') : video;
+  const nextInput = distinct ? original.tracks.find(track => track.name === 'video-1080' && track.role === 'video') : video;
+  assert.ok(viewInput && nextInput, 'Distinct program fixture needs 720p and 1080p video');
   assert.ok(video.width === 640 && video.height === 360 && video.codec.startsWith('avc1.'), 'Program fixture needs native 640x360 AVC');
   assert.ok(english.codec === 'opus' && spanish.codec === 'opus', 'Program LOC fixture requires Opus alternatives');
   const { tsImport } = createRequire(new URL('../../examples/node-publisher/package.json', import.meta.url))('tsx/esm/api');
@@ -33,13 +40,13 @@ export async function prepareProgramSwitchVariant(source, destination, provenanc
   /** @type {typeof import('../../packages/loc/src/index.js')} */
   const headers = await tsImport('../../packages/loc/src/index.ts', import.meta.url);
   // The demo relay's fixed names are opaque wire identifiers. Every video
-  // clone still declares its actual 640x360 dimensions and identical AVC init;
-  // the suffix never selects or relabels the encoded rendition.
+  // track declares the dimensions and AVC init of its actual input; the
+  // suffix never selects or relabels the encoded rendition.
   const definitions = /** @type {const} */ ([
     { key: 'oldVideo', input: video, name: 'video-360', renderGroup: 1, altGroup: 1, offsetUs: 0n },
     { key: 'oldAudio', input: english, name: 'audio-en', renderGroup: 1, altGroup: 2, offsetUs: 0n },
-    { key: 'viewVideo', input: video, name: 'video-720', renderGroup: 1, altGroup: 4, offsetUs: 700_000_000n },
-    { key: 'nextVideo', input: video, name: 'video-1080', renderGroup: 2, altGroup: 11, offsetUs: 90_000_000n },
+    { key: 'viewVideo', input: viewInput, name: 'video-720', renderGroup: 1, altGroup: 4, offsetUs: 700_000_000n },
+    { key: 'nextVideo', input: nextInput, name: 'video-1080', renderGroup: 2, altGroup: 11, offsetUs: 90_000_000n },
     { key: 'nextAudio', input: spanish, name: 'audio-es', renderGroup: 2, altGroup: 12, offsetUs: 900_000_000n },
   ]);
   /** @type {import('../../examples/node-publisher/src/fixture.js').FixtureTrack[]} */
@@ -99,7 +106,8 @@ export async function prepareProgramSwitchVariant(source, destination, provenanc
     const properties = loc.locFrameProperties(prepared, firstFrame, 0, 4, 'media', 0n);
     const firstLocUs = headers.parseLocHeaders(properties, { wireProfile: 'd18-delta-vi64' }).captureTimestamp;
     assert.equal(firstLocUs, firstUs, `${name}: LOC publisher lost the on-disk raw presentation origin`);
-    timing[definition.key] = { name, sourceTrack: input.name, role: input.role, renderGroup: definition.renderGroup,
+    timing[definition.key] = { name, sourceTrack: input.name, role: input.role, codec: input.codec,
+      ...(input.role === 'video' ? { width: input.width, height: input.height } : {}), renderGroup: definition.renderGroup,
       altGroup: definition.altGroup, offsetUs: String(offsetUs), firstPresentationTimeUs: String(firstUs),
       firstLocTimeUs: String(firstLocUs), timescale: context.timescale, samples: durationTicks.length,
       compositionOffsetsTicks, durationTicks };
@@ -109,12 +117,15 @@ export async function prepareProgramSwitchVariant(source, destination, provenanc
   for (const [target, origin, delta] of /** @type {const} */ ([[viewVideo, oldVideo, 700_000_000n], [nextVideo, oldVideo, 90_000_000n],
     [nextAudio, oldAudio, 900_000_000n]])) {
     assert.equal(BigInt(target.firstPresentationTimeUs) - BigInt(origin.firstPresentationTimeUs), delta, `${target.name}: wrong raw offset`);
-    assert.deepEqual(target.durationTicks, origin.durationTicks, `${target.name}: pacing changed`);
-    assert.deepEqual(target.compositionOffsetsTicks, origin.compositionOffsetsTicks, `${target.name}: CTOs changed`);
+    /** @param {number[]} ticks @param {number[]} other */
+    const sameTime = (ticks, other) => ticks.length === other.length
+      && ticks.every((value, index) => BigInt(value) * BigInt(origin.timescale) === BigInt(/** @type {number} */ (other[index])) * BigInt(target.timescale));
+    assert.ok(sameTime(target.durationTicks, origin.durationTicks), `${target.name}: pacing changed`);
+    assert.ok(sameTime(target.compositionOffsetsTicks, origin.compositionOffsetsTicks), `${target.name}: CTOs changed`);
   }
   /** @type {import('./program-switch.fixture.mjs').ProgramSwitchVariant} */
   const variant = { kind: 'header-timing-rewrite', metadataOnly: false, mediaBytesUnchanged: false, encodedPayloadUnchanged: true,
-    tracks: { oldVideo, oldAudio, viewVideo, nextVideo, nextAudio }, fileHashes, encodedPayloadProof,
+    videoInit: distinct ? 'distinct' : 'identical', tracks: { oldVideo, oldAudio, viewVideo, nextVideo, nextAudio }, fileHashes, encodedPayloadProof,
     maps: {
       program: { video: { sourceTimeUs: nextVideo.firstPresentationTimeUs, referenceTimeUs: oldAudio.firstPresentationTimeUs },
         audio: { sourceTimeUs: nextAudio.firstPresentationTimeUs, referenceTimeUs: oldAudio.firstPresentationTimeUs } },

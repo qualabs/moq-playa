@@ -217,11 +217,22 @@ try {
         join(artifacts, 'locAudioSwitchSameSet'), result.fixtures.locAlternatives, true);
     }
     if (selectedCase === 'loc-program-switch-reference-map' || selectedCase === 'loc-view-switch-reference-map'
-        || mseProgramSwitchCases.some(item => item.name === selectedCase)) {
+        || mseProgramSwitchCases.some(item => item.name === selectedCase && !item.retype)) {
       result.fixtures.locProgramAlternatives = await prepareFixture(join(artifacts, 'locProgramAlternatives'), namespace,
         false, abort.signal, true, 'opus');
       result.fixtures.locProgramSwitch = await prepareProgramSwitchVariant(join(artifacts, 'locProgramAlternatives'),
         join(artifacts, 'locProgramSwitch'), result.fixtures.locProgramAlternatives);
+    }
+    if (mseProgramSwitchCases.some(item => item.name === selectedCase && item.retype)) {
+      // The old 360p video is AVC level 3.0 and the targets level 4.0, so each
+      // switch changes the codec string, the size and the initialization.
+      result.fixtures.retypeProgramAlternatives = await prepareFixture(join(artifacts, 'retypeProgramAlternatives'), namespace,
+        false, abort.signal, true, 'opus', false,
+        { tracks: { 'video-360': { trackId: 1, videoTimescale: 12288, videoLevel: '3.0', expectedCodec: 'avc1.42c01e' },
+          'video-720': { trackId: 3, videoTimescale: 60000, videoLevel: '4.0', expectedCodec: 'avc1.42c028' },
+          'video-1080': { trackId: 4, videoTimescale: 90000, videoLevel: '4.0', expectedCodec: 'avc1.42c028' } } });
+      result.fixtures.retypeProgramSwitch = await prepareProgramSwitchVariant(join(artifacts, 'retypeProgramAlternatives'),
+        join(artifacts, 'retypeProgramSwitch'), result.fixtures.retypeProgramAlternatives, { distinctVideo: true });
     }
     result.fixtures.retimed = await prepareFixture(join(artifacts, 'retimed'), namespace, false, abort.signal, false, 'aac', false,
       { videoTimescale: 60000 });
@@ -279,11 +290,13 @@ try {
       expected: { videoWidth: 640, videoHeight: 360, audioHz: scenario.audioHz, videoFps: 24,
         outputKind: scenario.version ? 'canvas' : 'video' },
     })),
-    ...mseProgramSwitchCases.filter(item => item.name === selectedCase).map(({ name, mode, outcome }) => ({
-      name, mseProgramSwitch: mode, mseOutcome: outcome, fixture: 'locProgramSwitch', silent: false, expectedFailure: null,
-      expected: { videoWidth: 640, videoHeight: 360, audioHz: outcome === 'adopt' && mode === 'program' ? 880 : 440,
-        videoFps: 24, outputKind: 'video' },
-    })),
+    ...mseProgramSwitchCases.filter(item => item.name === selectedCase).map(({ name, mode, outcome, retype }) => {
+      const height = retype && outcome === 'adopt' ? mode === 'program' ? 1080 : 720 : 360;
+      return { name, mseProgramSwitch: mode, mseOutcome: outcome, mseRetype: retype,
+        fixture: retype ? 'retypeProgramSwitch' : 'locProgramSwitch', silent: false, expectedFailure: null,
+        expected: { videoWidth: height * 16 / 9, videoHeight: height, audioHz: outcome === 'adopt' && mode === 'program' ? 880 : 440,
+          videoFps: 24, outputKind: 'video' } };
+    }),
     // These cases run only when explicitly selected.
     ...[
       { name: 'loc-program-switch-reference-map', programSwitch: 'program', audioHz: 880 },
@@ -494,6 +507,7 @@ try {
       if (scenario.programSwitch) query.set('runtimeMedia', '1');
       if (scenario.mseProgramSwitch) {
         query.set('runtimeMedia', '1'); query.set('nativeMse', '1'); query.set('mseProgram', '1');
+        if (process.argv.includes('--debug')) query.set('debug', 'mse');
         caseResult.media = { packaging: 'cmaf', video: 'H.264', audio: 'Opus', output: 'MSE' };
       }
       if (scenario.altGroup !== undefined) query.set('altGroup', String(scenario.altGroup));
@@ -553,7 +567,7 @@ try {
           caseResult.mseProgramSwitch = {};
           caseResult.programFixture = result.fixtures[scenario.fixture].programSelectionVariant;
           observed = await checkMseProgramSwitch(page, caseResult.mseProgramSwitch, bounded, {
-            mode: scenario.mseProgramSwitch, outcome: scenario.mseOutcome, namespace, relayUrl,
+            mode: scenario.mseProgramSwitch, outcome: scenario.mseOutcome, retype: scenario.mseRetype, namespace, relayUrl,
             expected: scenario.expected, variant: caseResult.programFixture });
         } else if (scenario.programSwitch) {
           caseResult.programSwitch = {};

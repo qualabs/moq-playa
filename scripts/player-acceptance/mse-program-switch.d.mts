@@ -6,14 +6,16 @@ import type { MseProgramObserverSnapshot } from './mse-program-switch-observer.m
 export { prepareProgramSwitchVariant as prepareMseProgramSwitchVariant } from './program-switch.fixture.mjs';
 export interface MseProgramSwitchPlan {
   mode: 'program' | 'view';
-  outcome: 'adopt' | 'queue-refusal';
+  outcome: 'adopt' | 'queue-refusal' | 'native-refusal' | 'capability-refusal';
+  /** The target video has its own initialization, so the running SourceBuffer is reconfigured. */
+  retype: boolean;
   namespace: string;
   relayUrl: string;
   expected: ExpectedPlayback;
   variant: ProgramSwitchVariant;
 }
 export const mseProgramSwitchCases: readonly {
-  name: string; mode: MseProgramSwitchPlan['mode']; outcome: MseProgramSwitchPlan['outcome'];
+  name: string; mode: MseProgramSwitchPlan['mode']; outcome: MseProgramSwitchPlan['outcome']; retype: boolean;
 }[];
 export type MseProgramSnapshot = ReturnType<Window['playerAcceptance']['snapshot']> & { mseProgram: MseProgramObserverSnapshot };
 export interface MseSelectionPoint {

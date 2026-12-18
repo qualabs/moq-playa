@@ -1,6 +1,9 @@
 export interface ProgramFixtureTrack {
   name: string;
   role: 'video' | 'audio';
+  codec?: string;
+  width?: number;
+  height?: number;
   renderGroup: number;
   altGroup: number;
   sourceTrack: string;
@@ -17,6 +20,8 @@ export interface ProgramSwitchVariant {
   metadataOnly: false;
   mediaBytesUnchanged: false;
   encodedPayloadUnchanged: true;
+  /** Whether the view and next-program video share the old video's initialization. */
+  videoInit?: 'identical' | 'distinct';
   tracks: Record<'oldVideo' | 'viewVideo' | 'nextVideo' | 'oldAudio' | 'nextAudio', ProgramFixtureTrack>;
   maps: {
     program: { video: { sourceTimeUs: string; referenceTimeUs: string }; audio: { sourceTimeUs: string; referenceTimeUs: string } };
@@ -27,6 +32,6 @@ export interface ProgramSwitchVariant {
   timingEvidence: string;
 }
 export function prepareProgramSwitchVariant(source: string, destination: string,
-  provenance: Readonly<Record<string, unknown>>): Promise<Record<string, unknown> & {
+  provenance: Readonly<Record<string, unknown>>, options?: { distinctVideo?: boolean }): Promise<Record<string, unknown> & {
     sha256: Record<string, string>; programSelectionVariant: ProgramSwitchVariant;
   }>;
