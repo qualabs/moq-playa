@@ -46,8 +46,9 @@ function placement(segment) {
  * @param {import('./mse-program-switch.mjs').MseProgramSwitchPlan} plan */
 function wireFailures(wire, plan) {
   const t = plan.variant.tracks;
-  const names = ['catalog', t.oldVideo.name, t.oldAudio.name,
-    ...(plan.mode === 'program' ? [t.nextVideo.name, t.nextAudio.name] : [t.viewVideo.name])];
+  // A capability refusal happens before any target request is issued.
+  const names = ['catalog', t.oldVideo.name, t.oldAudio.name, ...(plan.outcome === 'capability-refusal' ? []
+    : plan.mode === 'program' ? [t.nextVideo.name, t.nextAudio.name] : [t.viewVideo.name])];
   const failures = new Set();
   if (!wire || wire.connections !== 1 || wire.overflow) failures.add('wire-owner');
   const records = wire?.subscriptions ?? [];
@@ -85,7 +86,7 @@ export function assessMseProgramSwitch(result, plan) {
         || item.beforeSha256 !== item.afterSha256)) failures.add('fixture-payload-proof');
   const targetSamples = observed.samples.filter(sample => sample.wallMs >= targetFromMs);
   const oldExpected = { ...plan.expected, ...oldDimensions(plan), outputKind: /** @type {const} */ ('video'), audioHz: 440 };
-  const newExpected = { ...oldExpected, audioHz: adopted && program ? 880 : 440 };
+  const newExpected = { ...plan.expected, outputKind: /** @type {const} */ ('video'), audioHz: adopted && program ? 880 : 440 };
   for (const reason of assessAudioSwitchOutput(baseline.samples, oldExpected).failures) failures.add(`baseline-${reason}`);
   for (const reason of assessAudioSwitchOutput(targetSamples, newExpected).failures) failures.add(`output-${reason}`);
   if (assessAudioSwitchOutput(targetSamples, { ...newExpected, audioHz: newExpected.audioHz === 440 ? 880 : 440 })
@@ -238,6 +239,19 @@ export async function checkMseProgramSwitch(page, evidence, bounded, plan) {
     const state = /** @type {Window['playerAcceptance'] & import('./mse-program-switch-observer.mjs').MseProgramPageHooks} */ (window.playerAcceptance);
     state.armMseReconfigurationRefusal(kind);
   }, plan.outcome === 'native-refusal' ? 'native' : 'capability'), 5000, 'arm one reconfiguration refusal');
+  // The publisher sends one Group per fixture loop and a prepared selection
+  // subscribes from the next Group, so its first target Object waits for the
+  // next loop boundary. Request with that boundary inside the staging budget.
+  const loop = plan.variant.tracks.oldVideo;
+  const loopUs = loop.durationTicks.reduce((sum, ticks) => sum + ticks, 0) * 1_000_000 / loop.timescale;
+  await bounded(page.waitForFunction(({ name, loopUs }) => {
+    const state = /** @type {Window['playerAcceptance'] & import('./mse-program-switch-observer.mjs').MseProgramPageHooks} */ (window.playerAcceptance);
+    const last = state.mseProgramSnapshot().segments.findLast(item => item.trackName === name && item.submittedAtMs !== null
+      && item.rawPtsTicks !== null && item.timescale !== null);
+    if (!last?.rawPtsTicks || !last.timescale) return false;
+    const phaseUs = Number(BigInt(last.rawPtsTicks) * 1_000_000n / BigInt(last.timescale)) % loopUs;
+    return phaseUs >= loopUs - 2_500_000 && phaseUs < loopUs - 1_000_000;
+  }, { name: loop.name, loopUs }, { polling: 50, timeout: 2 * loopUs / 1000 }), 2 * loopUs / 1000 + 2000, 'request phase before the next published Group');
   evidence.requestedAtMs = await bounded(page.evaluate(() => performance.now()), 5000, 'mapped MSE request time');
   // The page's existing public helpers keep the canonical opaque token in its
   // realm. For a refusal retain the descriptive reference before calling them.
@@ -250,14 +264,23 @@ export async function checkMseProgramSwitch(page, evidence, bounded, plan) {
   evidence.timeline = response.timeline;
   const beforeFrames = evidence.before.sample?.presentedFrames;
   assert.ok(typeof beforeFrames === 'number', 'Missing real pre-switch rVFC output');
-  await bounded(page.waitForFunction(({ requestedAtMs, frames, hz, width, height }) => {
+  // Adoption cuts at the target's first keyframe, at the live edge. Frames
+  // the playhead still presents before that cut are old output, so the
+  // target window opens once presentation reaches the first target append.
+  const adoptedVideo = plan.outcome !== 'adopt' ? null
+    : JSON.stringify([[plan.namespace], plan.mode === 'program' ? plan.variant.tracks.nextVideo.name : plan.variant.tracks.viewVideo.name]);
+  await bounded(page.waitForFunction(({ requestedAtMs, frames, hz, width, height, adoptedVideo }) => {
     const sample = window.playerAcceptance.latestSample;
+    const state = /** @type {Window['playerAcceptance'] & import('./mse-program-switch-observer.mjs').MseProgramPageHooks} */ (window.playerAcceptance);
+    const first = adoptedVideo === null ? null : state.mseProgramSnapshot().segments.find(item => item.sourceKey === adoptedVideo
+      && item.state === 'appended' && item.rebasedPtsTicks !== null && item.timescale !== null && item.offset !== null);
+    const cut = first ? Number(first.rebasedPtsTicks) / /** @type {number} */ (first.timescale) + /** @type {number} */ (first.offset) : null;
     return sample !== undefined && sample.outputKind === 'video' && sample.presentedFrames >= frames + 8
       && typeof sample.nativeFrameAtMs === 'number' && sample.nativeFrameAtMs > requestedAtMs && sample.wallMs > requestedAtMs && sample.pictureChange > 1
       && sample.nativeFrameWidth === width && sample.nativeFrameHeight === height && sample.audioRms > 0.015
-      && Math.abs(sample.audioPeakHz - hz) <= 35;
+      && Math.abs(sample.audioPeakHz - hz) <= 35 && (adoptedVideo === null || cut !== null && sample.presentedMediaTimeS >= cut);
   }, { requestedAtMs: evidence.requestedAtMs, frames: beforeFrames, width: plan.expected.videoWidth, height: plan.expected.videoHeight,
-    hz: plan.outcome === 'adopt' && plan.mode === 'program' ? 880 : 440 }, { polling: 100, timeout: 15000 }), 17000, 'fresh native MSE output');
+    hz: plan.outcome === 'adopt' && plan.mode === 'program' ? 880 : 440, adoptedVideo }, { polling: 100, timeout: 15000 }), 17000, 'fresh native MSE output');
   evidence.targetFromMs = await bounded(page.evaluate(() => performance.now()), 5000, 'native target window start');
   evidence.readinessAfterMs = evidence.targetFromMs - evidence.requestedAtMs;
   await bounded(page.waitForTimeout(5750), 7000, 'continuing native MSE video/PCM window');

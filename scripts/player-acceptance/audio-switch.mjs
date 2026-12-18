@@ -13,7 +13,7 @@ export function assessAudioSwitchOutput(samples, expected) {
   const assessment = assessPlayback(samples, expected);
   const failures = new Set(assessment.failures);
   if ((expected.outputKind ?? 'video') === 'video') {
-    if (samples.some(sample => sample.nativeFrameWidth !== 640 || sample.nativeFrameHeight !== 360)) {
+    if (samples.some(sample => sample.nativeFrameWidth !== expected.videoWidth || sample.nativeFrameHeight !== expected.videoHeight)) {
       failures.add('native-video-identity');
     }
   } else {
