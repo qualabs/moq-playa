@@ -483,3 +483,32 @@ it('keeps staging target media past the preparation cap while the reconfiguratio
     expect(markers(f.sourceAppends, 51)).toHaveLength(111);
   } finally { await f.destroy(); }
 });
+
+it('restores the adopted view init and codec when a later rendition switch in that view fails', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: { viewVideo: retypedView }, deferChangeType: true });
+  try {
+    const low = { name: 'video', namespace: ['program', 'one', 'alternate-picture-low'] };
+    const lowInit = buildInit({ trackId: 12, timescale: 30000, handler: 'vide', trex: { duration: 600 } });
+    const catalog = JSON.parse(new TextDecoder().decode(f.catalog)) as { tracks: Array<Record<string, unknown>> };
+    const view = catalog.tracks.find(track => track.namespace === mseMediaRefs.viewVideo.namespace.join('/'))!;
+    catalog.tracks.push({ ...view, namespace: low.namespace.join('/'), codec: 'avc1.640015', width: 320, height: 180,
+      bitrate: 50_000, initData: Buffer.from(lowInit).toString('base64') });
+    await f.wire.send(mseMediaRefs.catalog, new TextEncoder().encode(JSON.stringify(catalog)), 2n); await flush(512);
+    const operation = await beginView(f);
+    await f.send('viewVideo', 700_080_000n, 0n, 40_000n);
+    f.reconfigurations[0]!.succeed(); await flush(512); await operation.selecting;
+    adoptedView(f);
+    expect(f.player.selection.videoAlternatives).toEqual([identity(mseMediaRefs.viewVideo), identity(low)]);
+    const switching = f.player.selectVideoTrack(low).catch(() => {});
+    await f.wire.accept(low, 402n);
+    await f.wire.send(low, f.chunk('viewVideo', 700_100_000n, 1n), 1701n); await flush(512);
+    expect(f.reconfigurations.map(call => [call.codec, call.init])).toEqual([
+      [retypedView.codec, f.inits.viewVideo], ['avc1.640015', lowInit]]);
+    f.reconfigurations[1]!.refuse(); await flush(512);
+    expect(f.reconfigurations.slice(2).map(call => [call.codec, call.init])).toEqual([[retypedView.codec, f.inits.viewVideo]]);
+    f.reconfigurations[2]!.succeed(); await flush(512); await switching;
+    expect(f.installed.get('video')).toEqual(f.inits.viewVideo);
+    expect(f.player.selection.video).toEqual(identity(mseMediaRefs.viewVideo));
+    expect(f.errors.some(error => error.severity === 'fatal')).toBe(false);
+  } finally { await f.destroy(); }
+});
