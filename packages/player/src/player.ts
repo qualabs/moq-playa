@@ -7259,7 +7259,8 @@ export class MoqtPlayer {
       if (!txn.committed && !txn.adopting?.mutated) {
         this.failMediaSelection(txn, cause);
         if (!txn.mutation) await this.restorePendingRetypes(txn);
-      } else if (!this._destroyed) {
+      } else if (!this._destroyed && this.mediaSource === txn.source && this.bootstrapGeneration === txn.generation
+          && this.connection === txn.conn) {
         this.failCatalogPlayback(createPlayerError('fatal', 'decoder', txn.selection && txn.outputs.has('video')
           ? PlayerErrorCode.VIDEO_DECODE_ERROR : PlayerErrorCode.AUDIO_DECODE_ERROR,
           `${txn.selection ? 'Media' : 'Audio'} selection failed after adoption`, { cause }));
@@ -7644,22 +7645,7 @@ export class MoqtPlayer {
         const runningCodec = this.catalogTrackFor(output.oldIdentity.name, output.oldIdentity.namespaceFields, output.role)?.codec;
         if (bytesEqual(init, running) && output.target.codec === runningCodec) delete output.retype;
         else this.prepareMseRetype(txn, output, runningCodec, init);
-        // Order only one source at a time. Group numbers do not align outputs.
-        output.staged.sort((a, b) => {
-          const ag = BigInt(a.obj.groupId), bg = BigInt(b.obj.groupId);
-          if (ag !== bg) return ag < bg ? -1 : 1;
-          const ao = BigInt(a.obj.objectId), bo = BigInt(b.obj.objectId);
-          return ao === bo ? 0 : ao < bo ? -1 : 1;
-        });
-        const start = output.evidence.firstUsableLocation;
-        if (!start) throw new Error('Prepared MSE output has no access-point Location');
-        // LOCMAF may need earlier objects in this group for its format state.
-        // Retain those only for decoder priming; CMAF has no such dependency.
-        const keep = output.staged.findIndex(item => BigInt(item.obj.groupId) > start.groupId
-          || BigInt(item.obj.groupId) === start.groupId
-            && (output.target.packaging === 'locmaf' || BigInt(item.obj.objectId) >= start.objectId));
-        if (keep < 0) throw new Error('Prepared MSE access point was not retained');
-        for (const item of output.staged.splice(0, keep)) this.discardMediaInput(item.input, 'awaiting keyframe');
+        const start = this.trimPreparedMseInput(output);
         this.validatePreparedMediaOutputs(txn);
         const packaging = output.target.packaging;
         if (packaging !== 'cmaf' && packaging !== 'locmaf') throw new Error('Unsupported MSE object packaging');
@@ -7695,7 +7681,16 @@ export class MoqtPlayer {
     }
     try {
       const retypes = [...txn.outputs.values()].filter(output => output.retype);
-      if (lease && retypes.length) await this.retypePreparedOutputs(txn, lease, retypes);
+      if (lease && retypes.length) {
+        await this.retypePreparedOutputs(txn, lease, retypes);
+        // Target media kept staging while the buffers were reconfigured.
+        for (const prepared of mseOutputs) {
+          const output = txn.outputs.get(prepared.role)!;
+          const init = this.preparedInitBytes(txn.prep, output.target, txn.catalog);
+          if (!init || !bytesEqual(init, prepared.init)) throw new Error(`Target ${prepared.role} initialization changed during reconfiguration`);
+          this.trimPreparedMseInput(output);
+        }
+      }
       this.validatePreparedMediaOutputs(txn);
       if (lease && !lease.current) throw new Error('MSE append ownership changed during preparation');
       this.validatePreparedMediaOutputs(txn);
@@ -7793,6 +7788,7 @@ export class MoqtPlayer {
         if (this.pendingMediaTerminals.get(txn.conn)?.get(id)?.drained) this.finishMediaTerminal(txn.conn, id);
       }
     } finally {
+      for (const item of txn.adopting?.held.splice(0) ?? []) item.drop();
       if (lease) {
         try { if (txn.committed || txn.adopting?.mutated) lease.discard(); else lease.resume(); }
         catch (error) {
@@ -7802,6 +7798,27 @@ export class MoqtPlayer {
         }
       }
     }
+  }
+
+  /** Order one MSE output's staged objects and drop those before its access point. */
+  private trimPreparedMseInput(output: PreparedMediaOutput): { readonly groupId: bigint; readonly objectId: bigint } {
+    // Order only one source at a time. Group numbers do not align outputs.
+    output.staged.sort((a, b) => {
+      const ag = BigInt(a.obj.groupId), bg = BigInt(b.obj.groupId);
+      if (ag !== bg) return ag < bg ? -1 : 1;
+      const ao = BigInt(a.obj.objectId), bo = BigInt(b.obj.objectId);
+      return ao === bo ? 0 : ao < bo ? -1 : 1;
+    });
+    const start = output.evidence.firstUsableLocation;
+    if (!start) throw new Error('Prepared MSE output has no access-point Location');
+    // LOCMAF may need earlier objects in this group for its format state.
+    // Retain those only for decoder priming; CMAF has no such dependency.
+    const keep = output.staged.findIndex(item => BigInt(item.obj.groupId) > start.groupId
+      || BigInt(item.obj.groupId) === start.groupId
+        && (output.target.packaging === 'locmaf' || BigInt(item.obj.objectId) >= start.objectId));
+    if (keep < 0) throw new Error('Prepared MSE access point was not retained');
+    for (const item of output.staged.splice(0, keep)) this.discardMediaInput(item.input, 'awaiting keyframe');
+    return start;
   }
 
   private canRetypeMse(source: MediaSourceLike | null | undefined, role: 'video' | 'audio', codec: string, init?: Uint8Array): boolean {
@@ -7852,7 +7869,10 @@ export class MoqtPlayer {
       }
       delete txn.adopting;
       lease.resume();
-      for (const item of adopting.held.splice(0)) item.replay();
+      const held = adopting.held.splice(0);
+      let index = 0;
+      try { for (; index < held.length; index++) held[index]!.replay(); }
+      finally { for (const item of held.slice(index + 1)) item.drop(); }
       throw error;
     }
   }
@@ -8366,6 +8386,8 @@ export class MoqtPlayer {
         // logged.
         this.restoreTimestampOffset(mediaType, record.offset, source);
       } catch (undoErr) {
+        // A source replaced or destroyed during the undo owns no playback left to protect.
+        if (this._destroyed || source !== this.mediaSource) continue;
         // A rejected `changeType` is NOT a promise that nothing changed —
         // there is no such guarantee in the interface, and a call that mutates
         // and then fails is exactly how this path is reached. So a buffer we

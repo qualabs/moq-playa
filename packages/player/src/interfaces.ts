@@ -405,8 +405,10 @@ export interface MediaAppendQueueLease {
 export interface MediaReconfigurationError extends Error {
   /**
    * False only when the native buffer was not changed: its MIME type,
-   * initialization and coded frames are as they were before the call. A
-   * rejection without this field is treated as having changed the buffer.
+   * initialization and coded frames are as they were before the call. Media
+   * queued outside a {@link MediaSourceLike.holdQueuedAppends} lease may
+   * still have been discarded. A rejection without this field is treated as
+   * having changed the buffer.
    */
   readonly mutated: boolean;
 }

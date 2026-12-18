@@ -334,6 +334,7 @@ it.each([
   ['a truncated moov', /LOCMAF section 6/, () => {
     const init = buildInit({ trackId: 12, timescale: 90000, handler: 'vide' }); return { init: init.subarray(0, init.length - 9) };
   }],
+  ['a sound track in its video init', /has no video track/, () => ({ init: buildInit({ trackId: 12, timescale: 48000, handler: 'soun' }) })],
   ['canChangeType refusing', /decoder metadata/, () => retypedView, () => false],
   ['no canChangeType', /decoder metadata/, () => retypedView, null],
 ] as Array<[string, RegExp, () => MseTrackSpec, (() => boolean) | null | undefined]>)('refuses a view with %s before any reconfiguration while old video continues', async (_name, reason, spec, canChangeType) => {
