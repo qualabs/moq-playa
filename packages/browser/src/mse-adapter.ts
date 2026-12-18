@@ -2041,7 +2041,8 @@ export class MseMediaSource implements MediaSourceLike {
    * @throws {MseReconfigurationError} If the SourceBuffer is not initialized,
    *         the reconfiguration fails or is superseded by a reset, or a MIME
    *         change requires unavailable `SourceBuffer.changeType()`. Its
-   *         `mutated` is false when the native buffer was left unchanged.
+   *         `mutated` is false when the MIME type and initialization are
+   *         unchanged and the parser was not reset.
    *
    * @see https://www.w3.org/TR/media-source-2/#dom-sourcebuffer-changetype
    * @see https://www.w3.org/TR/media-source-2/#sourcebuffer-init-segment-received
@@ -2091,7 +2092,9 @@ export class MseMediaSource implements MediaSourceLike {
       // Append the new init segment and wait for it to commit. Done
       // outside doAppend because init segments carry no tfdt/trun and
       // must skip the timeline-overlap path. A native refusal of either
-      // call (MSE §5.2 step 4, §5.5.4 step 7) leaves the buffer unchanged.
+      // call (MSE §5.2 step 4, §5.5.4 step 7) leaves the MIME type and
+      // initialization unchanged and the parser not reset; eviction before
+      // a quota refusal (§5.5.4 step 6) may still have removed coded frames.
       let init: BufferOperation;
       try {
         if (retype) {

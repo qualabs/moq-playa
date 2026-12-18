@@ -404,10 +404,12 @@ export interface MediaAppendQueueLease {
 /** Why {@link MediaSourceLike.changeType} rejected. */
 export interface MediaReconfigurationError extends Error {
   /**
-   * False only when the native buffer was not changed: its MIME type,
-   * initialization and coded frames are as they were before the call. Media
-   * queued outside a {@link MediaSourceLike.holdQueuedAppends} lease may
-   * still have been discarded. A rejection without this field is treated as
+   * False only when the buffer's MIME type and initialization are unchanged
+   * and its parser was not reset, so already buffered media still decodes
+   * without a new random access point. Coded frames may still have been
+   * evicted (MSE §5.5.4 step 6 runs before the step 7 quota refusal), and
+   * media queued outside a {@link MediaSourceLike.holdQueuedAppends} lease
+   * may have been discarded. A rejection without this field is treated as
    * having changed the buffer.
    */
   readonly mutated: boolean;
