@@ -7394,7 +7394,8 @@ export class MoqtPlayer {
     if (!this.mediaSelectionRouteCurrent(txn)) return false;
     if (txn.rawInputs.has(obj)) return true;
     const bytes = MoqtPlayer.STAGED_EVENT_BASE_BYTES + (obj.kind === 'data' ? obj.payload.byteLength + (obj.extensions?.byteLength ?? 0) : 0);
-    if (txn.inputCount >= SWITCH_STAGING_MAX_OBJECTS || bytes > MoqtPlayer.MAX_STAGED_BYTES - txn.retainedBytes) {
+    // Reconfiguration is bounded by one native call per role; its staging is not capped.
+    if (!txn.adopting && (txn.inputCount >= SWITCH_STAGING_MAX_OBJECTS || bytes > MoqtPlayer.MAX_STAGED_BYTES - txn.retainedBytes)) {
       this.failMediaSelection(txn, new Error('Audio selection input retention limit exceeded')); return false;
     }
     txn.rawInputs.add(obj); txn.inputCount++; txn.retainedBytes += bytes;
@@ -7419,7 +7420,7 @@ export class MoqtPlayer {
     if (txn.committed) return false;
     if (!this.mediaSelectionRouteCurrent(txn)) { this.discardMediaInput(input, 'route retired'); return true; }
     const bytes = obj.kind === 'data' ? obj.payload.byteLength : 0;
-    if (bytes > MoqtPlayer.MAX_STAGED_BYTES - txn.retainedBytes) {
+    if (!txn.adopting && bytes > MoqtPlayer.MAX_STAGED_BYTES - txn.retainedBytes) {
       this.discardMediaInput(input, 'buffer full'); this.failMediaSelection(txn, new Error('Transformed audio retention limit exceeded')); return true;
     }
     txn.retainedBytes += bytes;
@@ -13285,7 +13286,9 @@ export class MoqtPlayer {
   private handleSessionGoaway(newSessionUri: string, conn: MoqtConnection): void {
     this.cancelLivenessRestarts(conn);
     this.log.info('GOAWAY received, uri=%s', newSessionUri || '(none)');
-    if (this.mediaSelection && !this.mediaSelection.committed) {
+    // A selection already reconfiguring its SourceBuffers finishes first; the
+    // migration is queued behind it.
+    if (this.mediaSelection && !this.mediaSelection.committed && !this.mediaSelection.adopting) {
       this.failMediaSelection(this.mediaSelection, new Error('Audio selection cancelled by session GOAWAY'));
     }
     // Established media is deliberately NOT cancelled here. Graceful switchover

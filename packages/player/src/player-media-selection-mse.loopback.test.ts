@@ -446,3 +446,40 @@ it('rejects a cancellation before adoption without reconfiguring', async () => {
     await oldStillSubmits(f, 1_000_080_000n, 2n);
   } finally { await f.destroy(); }
 });
+
+it.each(['completes', 'is refused while the adapter still waits on an in-flight append'] as const)(
+  'finishes the selection before a session GOAWAY migrates when the reconfiguration %s', async outcome => {
+    const f = await mediaSelectionMseFixture({ tracks: { viewVideo: retypedView }, deferChangeType: true });
+    try {
+      const operation = await beginView(f);
+      await f.send('viewVideo', 700_080_000n, 0n, 40_000n);
+      await f.wire.goaway('https://mse-program-selection.invalid/replacement'); await flush(512);
+      expect(operation.state.status).toBe('pending');
+      expect(f.transportCalls).toHaveLength(1);
+      if (outcome === 'completes') {
+        f.reconfigurations[0]!.succeed(); await flush(512);
+        expect(operation.state.status, String(operation.state.error)).toBe('fulfilled');
+        expect(f.player.selection.video).toEqual(identity(mseMediaRefs.viewVideo));
+      } else {
+        f.reconfigurations[0]!.refuse('Error'); await flush(512);
+        await expect(operation.selecting).rejects.toThrow();
+        expect(f.player.selection).toEqual(operation.before);
+      }
+      expect(f.errors.some(error => error.severity === 'fatal')).toBe(false);
+      expect(f.transportCalls).toEqual(['https://mse-program-selection.invalid/live', 'https://mse-program-selection.invalid/replacement']);
+    } finally { await f.destroy(); }
+  });
+
+it('keeps staging target media past the preparation cap while the reconfiguration is pending', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: { viewVideo: retypedView }, deferChangeType: true,
+    config: { maxBufferDepth: 2048 } });
+  try {
+    const operation = await beginView(f);
+    await f.send('viewVideo', 700_080_000n, 0n, 40_000n);
+    for (let object = 1n; object <= 110n; object++) await f.send('viewVideo', 700_080_000n + object * 20_000n, object, 40_000n);
+    expect(operation.state.status).toBe('pending');
+    f.reconfigurations[0]!.succeed(); await flush(512);
+    expect(operation.state.status, String(operation.state.error)).toBe('fulfilled');
+    expect(markers(f.sourceAppends, 51)).toHaveLength(111);
+  } finally { await f.destroy(); }
+});
